@@ -129,62 +129,7 @@ impl LlmProvider for AnthropicProvider {
     fn name(&self) -> &str { "Anthropic" }
 
     fn models(&self) -> Vec<Model> {
-        vec![
-            Model {
-                id: "claude-3-5-haiku-20241022".into(), name: "Claude Haiku 3.5".into(),
-                reasoning: false, context_window: 200_000, max_tokens: 8_192,
-                cost: ModelCost { input: 0.8, output: 4.0, cache_read: 0.08, cache_write: 1.0 },
-            },
-            Model {
-                id: "claude-haiku-4-5-20251001".into(), name: "Claude Haiku 4.5".into(),
-                reasoning: true, context_window: 200_000, max_tokens: 64_000,
-                cost: ModelCost { input: 1.0, output: 5.0, cache_read: 0.1, cache_write: 1.25 },
-            },
-            Model {
-                id: "claude-sonnet-4-20250514".into(), name: "Claude Sonnet 4".into(),
-                reasoning: true, context_window: 200_000, max_tokens: 64_000,
-                cost: ModelCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
-            },
-            Model {
-                id: "claude-sonnet-4-5-20250929".into(), name: "Claude Sonnet 4.5".into(),
-                reasoning: true, context_window: 200_000, max_tokens: 64_000,
-                cost: ModelCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
-            },
-            Model {
-                id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(),
-                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
-                cost: ModelCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
-            },
-            Model {
-                id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(),
-                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
-                cost: ModelCost { input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 },
-            },
-            Model {
-                id: "claude-opus-4-7".into(), name: "Claude Opus 4.7".into(),
-                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
-                cost: ModelCost { input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 },
-            },
-            Model {
-                id: "claude-opus-4-8".into(), name: "Claude Opus 4.8".into(),
-                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
-                cost: ModelCost { input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 },
-            },
-            Model {
-                id: "claude-opus-5".into(), name: "Claude Opus 5".into(),
-                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
-                cost: ModelCost { input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 },
-            },
-            // Anthropic's most capable widely released model: a tier above Opus,
-            // natively 1M-context with always-on adaptive thinking. (Its restricted
-            // sibling Claude Mythos 5 is absent from this account's model list, so
-            // listing it would only add an unusable, never-resolving entry.)
-            Model {
-                id: "claude-fable-5".into(), name: "Claude Fable 5".into(),
-                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
-                cost: ModelCost { input: 10.0, output: 50.0, cache_read: 1.0, cache_write: 12.5 },
-            },
-        ]
+        catalog().into_iter().map(|(model, _)| model).collect()
     }
 
     fn is_authenticated(&self) -> bool {
@@ -282,16 +227,156 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn stream(&self, opts: RequestOptions) -> Result<EventStream, ApiError> {
+        let caps = capabilities(&opts.model.id).ok_or_else(|| {
+            ApiError::other(format!("'{}' is not in the Anthropic catalog", opts.model.id))
+        })?;
         let (api_key, is_oauth) = self.ensure_valid_token().await
             .map_err(|e| ApiError::other(format!("{e:#}")))?;
         let auth = if is_oauth { Auth::Oauth } else { Auth::ApiKey };
 
         let resolved = resolve_blobs(&opts).await;
-        let request = build_request(&api_key, auth, &opts, &resolved);
+        let request = build_request(&api_key, auth, &opts, caps, &resolved);
         let bytes = sse::send(request, classify_error).await?;
         let state = AnthropicState::new(is_oauth, opts.tools.to_vec());
         Ok(Box::pin(sse::drive_sse_stream(bytes, state)))
     }
+}
+
+/// One Anthropic model per row: the provider-agnostic `Model` for every other
+/// layer, beside the [`Capabilities`] for this file alone. Both fields sit in
+/// one row, so adding a model cannot omit its thinking shape or its beta
+/// envelope. An incomplete row does not compile, and the error names the
+/// missing fields.
+///
+/// These rows list the models reachable by this account's OAuth credential.
+/// Anthropic serves a wider catalog than any one subscription can call, so a
+/// request over OAuth for a model outside this list fails with a 404. The
+/// `ANTHROPIC_API_KEY` path may reach models outside this list. Adding a row
+/// can also invalidate [`CLAUDE_CODE_USER_AGENT`], because Anthropic
+/// version-gates new models on the version in that string.
+///
+/// `context_window` is the size actually spendable in a request, not always the
+/// size Anthropic advertises in `GET /v1/models` -- see the Sonnet 4.5 row.
+fn catalog() -> Vec<(Model, Capabilities)> {
+    vec![
+        (
+            Model {
+                id: "claude-haiku-4-5-20251001".into(), name: "Claude Haiku 4.5".into(),
+                reasoning: true, context_window: 200_000, max_tokens: 64_000,
+                cost: ModelCost { input: 1.0, output: 5.0, cache_read: 0.1, cache_write: 1.25 },
+            },
+            Capabilities { thinking: ThinkingMode::Budget, mid_conversation_system: false },
+        ),
+        // Anthropic advertises a 1M window for Sonnet 4.5 in `GET /v1/models`,
+        // but that figure is an entitlement rather than a usable size. A
+        // 210k-token request is refused with
+        // `prompt is too long: 210713 tokens > 200000 maximum`, and the
+        // `context-1m-2025-08-07` opt-in does not lift the limit. A request can
+        // spend 200k, so 200k is the size in the session gauge.
+        (
+            Model {
+                id: "claude-sonnet-4-5-20250929".into(), name: "Claude Sonnet 4.5".into(),
+                reasoning: true, context_window: 200_000, max_tokens: 64_000,
+                cost: ModelCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+            },
+            Capabilities { thinking: ThinkingMode::Budget, mid_conversation_system: false },
+        ),
+        (
+            Model {
+                id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(),
+                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
+                cost: ModelCost { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+            },
+            Capabilities { thinking: ThinkingMode::Adaptive, mid_conversation_system: false },
+        ),
+        (
+            Model {
+                id: "claude-sonnet-5".into(), name: "Claude Sonnet 5".into(),
+                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
+                cost: ModelCost { input: 2.0, output: 10.0, cache_read: 0.2, cache_write: 2.5 },
+            },
+            Capabilities { thinking: ThinkingMode::Adaptive, mid_conversation_system: true },
+        ),
+        (
+            Model {
+                id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(),
+                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
+                cost: ModelCost { input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 },
+            },
+            Capabilities { thinking: ThinkingMode::Adaptive, mid_conversation_system: false },
+        ),
+        (
+            Model {
+                id: "claude-opus-4-7".into(), name: "Claude Opus 4.7".into(),
+                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
+                cost: ModelCost { input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 },
+            },
+            Capabilities { thinking: ThinkingMode::Adaptive, mid_conversation_system: false },
+        ),
+        (
+            Model {
+                id: "claude-opus-4-8".into(), name: "Claude Opus 4.8".into(),
+                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
+                cost: ModelCost { input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 },
+            },
+            Capabilities { thinking: ThinkingMode::Adaptive, mid_conversation_system: true },
+        ),
+        (
+            Model {
+                id: "claude-opus-5".into(), name: "Claude Opus 5".into(),
+                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
+                cost: ModelCost { input: 5.0, output: 25.0, cache_read: 0.5, cache_write: 6.25 },
+            },
+            Capabilities { thinking: ThinkingMode::Adaptive, mid_conversation_system: true },
+        ),
+        // Fable is a tier above Opus and is Anthropic's most capable widely
+        // released model: natively 1M-context, adaptive, with no thinking off
+        // switch. Anthropic prices Fable 5.1 cache reads at a quarter of Fable
+        // 5 cache reads and charges the same rates otherwise. Anthropic ships
+        // the restricted model Mythos under trusted access only, and a Mythos
+        // request from this account fails with a 404. A Mythos row would
+        // resolve here and then fail at request time.
+        (
+            Model {
+                id: "claude-fable-5".into(), name: "Claude Fable 5".into(),
+                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
+                cost: ModelCost { input: 10.0, output: 50.0, cache_read: 1.0, cache_write: 12.5 },
+            },
+            Capabilities { thinking: ThinkingMode::AdaptiveNoOff, mid_conversation_system: true },
+        ),
+        (
+            Model {
+                id: "claude-fable-5-1".into(), name: "Claude Fable 5.1".into(),
+                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
+                cost: ModelCost { input: 10.0, output: 50.0, cache_read: 0.25, cache_write: 12.5 },
+            },
+            Capabilities { thinking: ThinkingMode::AdaptiveNoOff, mid_conversation_system: true },
+        ),
+    ]
+}
+
+/// The per-model request details, different from one model to the next.
+/// Everything else about a model is provider-agnostic and belongs in `Model`:
+/// the window, the rate card. These two fields are Anthropic wire details, and
+/// no other layer should read them.
+#[derive(Clone, Copy)]
+struct Capabilities {
+    thinking: ThinkingMode,
+    /// Whether Anthropic aligned this model with system blocks inside the
+    /// message stream. Such a model takes the `mid-conversation-system` beta.
+    /// ri puts all system content at the top of a request instead, so the
+    /// opt-in has no effect today. Sending it keeps the request envelope equal
+    /// to the alignment envelope, and mid-stream system content would then need
+    /// no further opt-in.
+    mid_conversation_system: bool,
+}
+
+/// Look up the catalog row for one model. Every `RequestOptions.model` is a
+/// `Model` returned verbatim by `registry::resolve`, and `registry::resolve`
+/// returns only rows from `catalog()`. A `None` here therefore means
+/// `registry::resolve` and `catalog()` no longer match.
+fn capabilities(model_id: &str) -> Option<Capabilities> {
+    catalog().into_iter().find(|(m, _)| m.id == model_id).map(|(_, caps)| caps)
 }
 
 /// The image formats Claude reads. Any other `image/*` is a certain format
@@ -489,12 +574,12 @@ fn from_claude_code_name(name: &str, original_tools: &[ToolSchema]) -> String {
 
 // -- Request building --
 
-fn build_request(api_key: &str, auth: Auth, opts: &RequestOptions, resolved: &media::ResolvedMap) -> reqwest::RequestBuilder {
-    let body = build_body(opts, auth, resolved);
+fn build_request(api_key: &str, auth: Auth, opts: &RequestOptions, caps: Capabilities, resolved: &media::ResolvedMap) -> reqwest::RequestBuilder {
+    let body = build_body(opts, auth, caps, resolved);
     let url = "https://api.anthropic.com/v1/messages";
 
-    let beta_header = assemble_betas(&opts.model.id, auth).join(",");
-    tracing::debug!(model = %opts.model.id, betas = %beta_header, "Anthropic request betas");
+    let beta_header = assemble_betas(&opts.model.id, auth, caps).join(",");
+    tracing::debug!(betas = %beta_header, "Anthropic request betas");
     tracing::trace!(url, %body, "Anthropic API request");
 
     let builder = reqwest::Client::new()
@@ -529,10 +614,13 @@ enum Auth {
     Oauth,
 }
 
-/// User-Agent presented when impersonating Claude Code over OAuth. Pinned to
-/// the Claude Code release whose beta envelope `assemble_betas` mirrors; bump
-/// the two together so the version and the betas stay one coherent contract.
-const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.170 (external, cli)";
+/// The User-Agent for impersonating Claude Code over OAuth. Anthropic
+/// version-gates new models on the version number in this string: a request for
+/// `claude-fable-5-1` with a User-Agent version of 2.1.250 or older is refused
+/// with a 400 `claude_code_version_too_old`. Pin a real Claude Code release.
+/// The beta envelope in `assemble_betas` comes from the same release, so bump
+/// the two together.
+const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.257 (external, cli)";
 
 /// User-Agent for direct api-key requests; ri has no reason to hide here.
 const RI_USER_AGENT: &str = concat!("ri/", env!("CARGO_PKG_VERSION"));
@@ -549,42 +637,48 @@ const INTERLEAVED_THINKING: &str = "interleaved-thinking-2025-05-14";
 const PROMPT_CACHING_SCOPE: &str = "prompt-caching-scope-2026-01-05";
 const MID_CONVERSATION_SYSTEM: &str = "mid-conversation-system-2026-04-07";
 
-/// Assemble the `anthropic-beta` opt-ins for one request, mirroring the slice
-/// of Claude Code's per-request assembler that actually applies to ri:
-/// first-party transport only, gated by model id and credential. The push
-/// order follows Claude Code so a wire diff against the real client stays small.
-fn assemble_betas(model_id: &str, auth: Auth) -> Vec<String> {
+/// Assemble the `anthropic-beta` opt-ins for one request. The set here is the
+/// part of Claude Code's per-request assembler applicable to ri: first-party
+/// transport only. The push order follows Claude Code, so a wire diff against
+/// the real client stays small.
+///
+/// Two gates are computed two different ways, matching the real client in each
+/// case. In Claude Code, `mid-conversation-system` comes from a per-model
+/// capability, so ri reads it off the catalog row; `claude-code` comes from a
+/// literal `includes("haiku")` test on the id, so ri tests the id the same way.
+fn assemble_betas(model_id: &str, auth: Auth, caps: Capabilities) -> Vec<String> {
     let mut betas: Vec<String> = Vec::new();
 
-    // `claude-code` tags agentic-coding traffic; Claude Code omits it for Haiku
-    // (`!isHaiku`). ri sends it only while impersonating Claude Code (OAuth),
-    // paired with the "You are Claude Code" system prefix build_body adds on
-    // that same path.
+    // `claude-code` is the opt-in for agentic-coding traffic. Claude Code omits
+    // it for Haiku (`if(!o)n.push(pr)` where `o = id.includes("haiku")`, still
+    // live in 2.1.257). ri sends it only while impersonating Claude Code
+    // (OAuth). On that same path, `build_body` adds the "You are Claude Code"
+    // system prefix.
     if auth == Auth::Oauth && !model_id.contains("haiku") {
         betas.push(CLAUDE_CODE.into());
     }
     if auth == Auth::Oauth {
         betas.push(OAUTH_AUTH.into());
     }
-    // Interleaved thinking: Claude Code's `tf$` on a first-party backend (ri is
-    // always first-party) reduces to "every model except the claude-3 family" --
-    // Haiku 4.5 included, verified against the live API. The `claude-haiku-4-5`
-    // carve-out in `tf$` only fires on non-first-party backends (bedrock, vertex,
-    // gateway), which ri never touches. Behind Claude Code's own kill-switch so a
-    // runaway turn can be reined in without a rebuild.
-    if !model_id.contains("claude-3-") && !env_flag("DISABLE_INTERLEAVED_THINKING") {
+    // Interleaved thinking. On a first-party backend (ri is always
+    // first-party) Claude Code's `tf$` reduces to "every model except the
+    // claude-3 family", and no claude-3 model reaches this account, so every
+    // catalog row qualifies. The `claude-haiku-4-5` carve-out alongside it
+    // applies only on non-first-party backends (bedrock, vertex, gateway), and
+    // ri uses none of those. This opt-in is behind Claude Code's own kill
+    // switch, so interleaved thinking can be disabled without a rebuild.
+    if !env_flag("DISABLE_INTERLEAVED_THINKING") {
         betas.push(INTERLEAVED_THINKING.into());
     }
     // Claude Code sends this on every first-party request, and ri is always
     // first-party. ri's body-root cache_control is honored without it, but it
     // keeps the envelope aligned with the client we impersonate.
     betas.push(PROMPT_CACHING_SCOPE.into());
-    // Mid-stream system blocks: Claude Code opts Opus 4.8, Opus 5, and Fable 5
-    // into this (not the wider Opus line). ri hoists all system content to the top
-    // of the request rather than weaving it in, so this is inert today -- but it
-    // mirrors the envelope these models were aligned with, and would switch on for
-    // free the day ri starts weaving system blocks into the message stream.
-    if model_id.contains("opus-4-8") || model_id.contains("opus-5") || model_id.contains("fable") {
+    // Mid-stream system blocks. Claude Code opts in per model, not per family:
+    // Sonnet 5, Opus 4.8, Opus 5, and both Fables have it, while Opus 4.6, Opus
+    // 4.7, and Sonnet 4.6 do not. The gate therefore comes from the catalog
+    // row, not from the id.
+    if caps.mid_conversation_system {
         betas.push(MID_CONVERSATION_SYSTEM.into());
     }
     // Manual escape hatch, appended verbatim (no dedup, matching Claude Code's
@@ -607,7 +701,7 @@ fn env_flag(key: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn build_body(opts: &RequestOptions, auth: Auth, resolved: &media::ResolvedMap) -> Value {
+fn build_body(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &media::ResolvedMap) -> Value {
     let oauth = auth == Auth::Oauth;
 
     // Only emit structured tool protocol for complete call+result pairs.
@@ -663,44 +757,34 @@ fn build_body(opts: &RequestOptions, auth: Auth, resolved: &media::ResolvedMap) 
     }
 
     if opts.model.reasoning {
-        apply_thinking(&mut body, opts.thinking, &opts.model.id);
+        apply_thinking(&mut body, opts.thinking, caps.thinking);
     }
 
     body
 }
 
-/// Which thinking-config shape a model accepts. Anthropic split the API in
-/// February 2026: the hybrid-reasoning generation (Opus 4.6+, Sonnet 4.6+) takes
-/// an adaptive effort suggestion, while older models still require a hard
-/// `budget_tokens` ceiling. Fable and Mythos are adaptive but always think --
-/// they reject an explicit `disabled` -- so they form their own mode.
+/// The thinking-config shape one model accepts. Anthropic split the API in
+/// February 2026: the hybrid-reasoning generation takes an adaptive effort
+/// suggestion, and older models still require a hard `budget_tokens` ceiling.
+/// Fable and Mythos are adaptive with no off switch -- `{"type":"disabled"}` is
+/// refused with a 400 -- so they form a third mode. That 400 covers the disable
+/// field only, and it is not a guarantee of a thinking block on every turn: at
+/// its least effort, Fable 5.1 returns no thinking block at all for a small
+/// question.
+#[derive(Clone, Copy)]
 enum ThinkingMode {
     Budget,
     Adaptive,
-    AdaptiveAlwaysOn,
+    AdaptiveNoOff,
 }
 
-fn thinking_mode(model_id: &str) -> ThinkingMode {
-    // Claude Code's `gH8` splits adaptive from budget; the always-on split is
-    // ri's own, learned from the live API. Substring matching so a dated id
-    // (`claude-opus-4-8-2026...`) classifies like its canonical form.
-    const ALWAYS_ON: &[&str] = &["fable", "mythos"];
-    const ADAPTIVE: &[&str] = &["opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "sonnet-4-6"];
-    if ALWAYS_ON.iter().any(|f| model_id.contains(f)) {
-        ThinkingMode::AdaptiveAlwaysOn
-    } else if ADAPTIVE.iter().any(|f| model_id.contains(f)) {
-        ThinkingMode::Adaptive
-    } else {
-        ThinkingMode::Budget
-    }
-}
-
-/// Write the thinking configuration for a reasoning model. Each mode reads "off"
-/// its own way: budget omits the field, adaptive sends an explicit `disabled`,
-/// and always-on falls to its least effort. The effort/budget maps, the disable
-/// ceiling, and the always-on 400 are all verified against the live API.
-fn apply_thinking(body: &mut Value, level: ThinkingLevel, model_id: &str) {
-    match thinking_mode(model_id) {
+/// Write the thinking configuration for a reasoning model. Off takes a
+/// different form in each mode: an omitted field in the budget mode, an
+/// explicit `disabled` in the adaptive mode, and least effort in the no-off
+/// mode. The effort/budget maps, the disable ceiling, and the no-off 400 are
+/// all verified against the live API.
+fn apply_thinking(body: &mut Value, level: ThinkingLevel, mode: ThinkingMode) {
+    match mode {
         ThinkingMode::Budget => {
             let budget = match level {
                 ThinkingLevel::Off => return, // an absent field is no extended thinking
@@ -722,12 +806,13 @@ fn apply_thinking(body: &mut Value, level: ThinkingLevel, model_id: &str) {
                 set_adaptive(body, adaptive_effort(level));
             }
         }
-        ThinkingMode::AdaptiveAlwaysOn => {
-            // Fable and Mythos always think -- an explicit `disabled` 400s -- so
-            // off becomes their least effort rather than an omitted field, which
-            // would drift to the default `high`, the opposite of off.
+        ThinkingMode::AdaptiveNoOff => {
+            // An explicit `disabled` for Fable and Mythos is refused with a
+            // 400, so off becomes least effort here. An omitted field would
+            // instead mean the default `high`, and `high` is the opposite of
+            // off.
             if level == ThinkingLevel::Off {
-                tracing::debug!(model = model_id, "thinking is always-on; 'off' clamped to minimum effort");
+                tracing::debug!("model has no thinking off switch; 'off' clamped to minimum effort");
             }
             set_adaptive(body, adaptive_effort(level));
         }
@@ -742,10 +827,22 @@ fn set_adaptive(body: &mut Value, effort: &str) {
     body["output_config"] = json!({ "effort": effort });
 }
 
-/// Map a thinking level to an adaptive effort. `Off` floors to `low`: the
-/// adaptive mode resolves off to an explicit disable before reaching here, so
-/// only the always-on models arrive with off -- where least effort is exactly
-/// what off can mean.
+/// Map a thinking level to an adaptive effort. Anthropic accepts five efforts --
+/// `low`, `medium`, `high`, `xhigh`, `max` -- against ri's four on-levels, so
+/// `XHigh` maps to `max`, and the intermediate `xhigh` is never sent. `XHigh`
+/// means the ceiling, and `max` is accepted by every adaptive model here.
+/// `xhigh` is a per-model capability, absent on Opus 4.6 and Sonnet 4.6; both
+/// of those models do accept `max`.
+///
+/// The cost of that mapping varies by family. On Claude Code's effort index the
+/// top two efforts are close for Opus and Fable -- Fable is 1.74 at `xhigh`
+/// against 1.91 at `max` -- and far apart for Sonnet 5, 2.41 at `xhigh` against
+/// 5.59 at `max`. `XHigh` on Sonnet 5 therefore costs more than twice the
+/// skipped effort.
+///
+/// `Off` floors to `low`. The adaptive mode resolves off to an explicit disable
+/// before this point, so off arrives here only for the no-off models, and for
+/// those models least effort is what off can mean.
 fn adaptive_effort(level: ThinkingLevel) -> &'static str {
     match level {
         ThinkingLevel::Off | ThinkingLevel::Low => "low",
