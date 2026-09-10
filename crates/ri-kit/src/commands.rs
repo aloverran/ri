@@ -20,6 +20,18 @@ pub struct PromptTemplate {
     pub description: String,
     pub content: String,
     pub path: PathBuf,
+    /// The raw frontmatter block, without its `---` fences. Empty when the
+    /// file has none. Kept so a caller can read its own keys through
+    /// [`PromptTemplate::field`].
+    pub frontmatter: String,
+}
+
+impl PromptTemplate {
+    /// The value of a `key: value` line in the frontmatter, with surrounding
+    /// quotes stripped. `None` when the key is absent.
+    pub fn field(&self, key: &str) -> Option<&str> {
+        extract_field(&self.frontmatter, key)
+    }
 }
 
 /// Load all .md prompt templates from a single directory.
@@ -123,6 +135,7 @@ fn load_dir(dir: &Path, out: &mut Vec<PromptTemplate>) {
             description,
             content: body.to_string(),
             path,
+            frontmatter: fm.to_string(),
         });
     }
 }
