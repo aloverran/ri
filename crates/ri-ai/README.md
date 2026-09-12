@@ -10,7 +10,7 @@ Currently supports Anthropic (Messages API), Google Gemini (Cloud Code Assist AP
 
 **gemini** -- Builds Google Cloud Code Assist requests. Three variants: `Cli` (cloudcode-pa.googleapis.com), `Antigravity` (daily sandbox endpoint for Gemini 3), and `ApiKey` (generativelanguage.googleapis.com). Handles Gemini's `thoughtSignature` requirement -- tool calls from other providers without valid signatures are converted to descriptive text. Thinking levels map to Gemini's `thinkingLevel` strings for Gemini 3, or `thinkingBudget` tokens for older models.
 
-**openai_codex** -- OpenAI Codex via the ChatGPT Responses API (`chatgpt.com/backend-api/codex/responses`). Device-code login via auth.openai.com: the user enters a short code from any device while ri polls for approval. Uses the Responses API format (instructions + typed input items, encrypted reasoning replay). Tool call IDs are compound (`call_id|item_id`).
+**openai_codex** -- OpenAI Codex via the ChatGPT Responses API (`chatgpt.com/backend-api/codex/responses`). Device-code login via auth.openai.com: the user enters a short code from any device while ri polls for approval. Uses the Responses API format (instructions + typed input items, encrypted reasoning replay).
 
 **turn** -- `Turn`: call a provider and accumulate the streamed response into content blocks. Thin wrapper over `LlmProvider::stream()` + `StreamAccumulator`. The fundamental "call the LLM once" building block.
 

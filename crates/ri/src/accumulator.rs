@@ -54,7 +54,12 @@ impl StreamAccumulator {
             StreamEvent::ThinkingStart => { self.thinking_buf.clear(); }
             StreamEvent::ThinkingDelta(d) => { self.thinking_buf.push_str(d); }
             StreamEvent::ThinkingEnd { replay } => {
-                if !self.thinking_buf.is_empty() {
+                // A thinking block holds two payloads: the readable text and
+                // the replay token. Either alone is enough to keep the block.
+                // An OpenAI reasoning item often arrives with encrypted
+                // content and no summary. Dropping it loses that reasoning on
+                // every later turn.
+                if !self.thinking_buf.is_empty() || replay.is_some() {
                     self.content.push(ContentBlock::Thinking {
                         thinking: std::mem::take(&mut self.thinking_buf),
                         replay: replay.clone(),

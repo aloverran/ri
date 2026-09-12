@@ -12,7 +12,6 @@
 //   - Messages use `input` array with typed items (input_text, function_call, etc.)
 //   - Reasoning is encrypted; the full item JSON is stored as a "signature"
 //     and replayed verbatim on future requests
-//   - Tool call IDs are compound: `call_id|item_id`
 //   - SSE events carry their type inside the JSON `data` payload, not in `event:`
 
 use std::fmt;
@@ -747,11 +746,9 @@ fn build_input_messages(messages: &[Message], resolved: &media::ResolvedMap) -> 
                                 }
                                 continue;
                             }
-                            let (call_id, item_id) = split_compound_id(id);
                             input.push(json!({
                                 "type": "function_call",
-                                "id": item_id,
-                                "call_id": call_id,
+                                "call_id": id,
                                 "name": name,
                                 "arguments": serde_json::to_string(args).unwrap_or_default(),
                             }));
@@ -788,12 +785,11 @@ fn build_input_messages(messages: &[Message], resolved: &media::ResolvedMap) -> 
                         .collect::<Vec<_>>()
                         .join("\n");
 
-                    let (call_id, _) = split_compound_id(tool_use_id);
                     // Codex has no is_error field on function_call_output; errors
                     // are already expressed in the text content itself.
                     input.push(json!({
                         "type": "function_call_output",
-                        "call_id": call_id,
+                        "call_id": tool_use_id,
                         "output": if text.is_empty() { "(empty)".to_string() } else { text },
                     }));
 
@@ -817,15 +813,6 @@ fn build_input_messages(messages: &[Message], resolved: &media::ResolvedMap) -> 
     }
 
     input
-}
-
-/// Split a compound tool call ID (`call_id|item_id`) into its parts.
-/// If not compound, treats the whole string as call_id with no item_id.
-fn split_compound_id(id: &str) -> (&str, Option<&str>) {
-    match id.split_once('|') {
-        Some((call, item)) => (call, Some(item)),
-        None => (id, None),
-    }
 }
 
 // -- SSE interpretation --
@@ -852,7 +839,11 @@ struct CodexState {
 enum CodexBlock {
     Reasoning,
     Message,
-    FunctionCall { call_id: String, item_id: String },
+    /// Keyed by `call_id`. Every provider has an equivalent of that id. The
+    /// item's own `fc_` id is dropped at this edge. The API pairs a call with
+    /// its output by `call_id` alone and accepts the item back without an
+    /// `fc_` id. Both are verified against the live API.
+    FunctionCall { call_id: String },
 }
 
 impl CodexState {
@@ -911,9 +902,7 @@ impl CodexState {
                     "function_call" => {
                         self.finish_current(&mut out);
                         let call_id = item["call_id"].as_str().unwrap_or("").to_string();
-                        let item_id = item["id"].as_str().unwrap_or("").to_string();
                         let name = item["name"].as_str().unwrap_or("").to_string();
-                        let compound_id = format!("{}|{}", call_id, item_id);
 
                         self.tool_json_buf.clear();
                         // Seed with any arguments already present in the added event
@@ -921,10 +910,8 @@ impl CodexState {
                             self.tool_json_buf.push_str(args);
                         }
 
-                        self.current = Some(CodexBlock::FunctionCall {
-                            call_id, item_id,
-                        });
-                        out.push(Ok(StreamEvent::ToolCallStart { id: compound_id, name }));
+                        self.current = Some(CodexBlock::FunctionCall { call_id: call_id.clone() });
+                        out.push(Ok(StreamEvent::ToolCallStart { id: call_id, name }));
                     }
                     _ => {}
                 }
@@ -967,10 +954,9 @@ impl CodexState {
             "response.function_call_arguments.delta" => {
                 if let Some(delta) = event["delta"].as_str() {
                     self.tool_json_buf.push_str(delta);
-                    if let Some(CodexBlock::FunctionCall { call_id, item_id, .. }) = &self.current {
-                        let compound_id = format!("{}|{}", call_id, item_id);
+                    if let Some(CodexBlock::FunctionCall { call_id }) = &self.current {
                         out.push(Ok(StreamEvent::ToolCallDelta {
-                            id: compound_id,
+                            id: call_id.clone(),
                             json_fragment: delta.to_string(),
                         }));
                     }
@@ -1009,9 +995,8 @@ impl CodexState {
                         }
                     }
                     "function_call" => {
-                        if let Some(CodexBlock::FunctionCall { call_id, item_id }) = &self.current {
-                            let compound_id = format!("{}|{}", call_id, item_id);
-                            out.push(Ok(StreamEvent::ToolCallEnd { id: compound_id, sig: None }));
+                        if let Some(CodexBlock::FunctionCall { call_id }) = &self.current {
+                            out.push(Ok(StreamEvent::ToolCallEnd { id: call_id.clone(), sig: None }));
                             self.current = None;
                         }
                     }
@@ -1072,9 +1057,8 @@ impl CodexState {
             Some(CodexBlock::Message) => {
                 out.push(Ok(StreamEvent::TextEnd { sig: None }));
             }
-            Some(CodexBlock::FunctionCall { call_id, item_id, .. }) => {
-                let compound_id = format!("{}|{}", call_id, item_id);
-                out.push(Ok(StreamEvent::ToolCallEnd { id: compound_id, sig: None }));
+            Some(CodexBlock::FunctionCall { call_id }) => {
+                out.push(Ok(StreamEvent::ToolCallEnd { id: call_id, sig: None }));
             }
             None => {}
         }

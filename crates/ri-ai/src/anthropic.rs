@@ -873,7 +873,7 @@ fn convert_message(msg: &Message, complete: &std::collections::HashSet<&str>, re
             ContentBlock::ToolResult { tool_use_id, .. } if !complete.contains(tool_use_id.as_str()) => {
                 c.tool_as_text().map(|t| json!({ "type": "text", "text": t }))
             }
-            _ => Some(convert_content(c, resolved)),
+            _ => convert_content(c, resolved),
         })
         .collect();
     let has_tool_results = msg.content.iter().any(|c| {
@@ -884,17 +884,33 @@ fn convert_message(msg: &Message, complete: &std::collections::HashSet<&str>, re
     json!({ "role": effective_role, "content": content })
 }
 
-fn convert_content(c: &ContentBlock, resolved: &media::ResolvedMap) -> Value {
-    match c {
-        ContentBlock::Text { text, .. } => json!({ "type": "text", "text": text }),
-        ContentBlock::Thinking { thinking, replay } => {
-            if let Some(ri::ThinkingReplay::Signature(s)) = replay {
-                json!({ "type": "thinking", "thinking": thinking, "signature": s })
-            } else {
-                // No signature or encrypted blob from another provider -- fall back to text.
-                json!({ "type": "text", "text": thinking })
+/// The Anthropic wire form of one block, or `None` when Claude has nothing to
+/// receive. Claude rejects a text block without non-whitespace content. Claude
+/// verifies thinking only by its own signature. Thinking without one is sent
+/// as labeled text, like an orphaned tool call. A blank block is left out.
+fn convert_content(c: &ContentBlock, resolved: &media::ResolvedMap) -> Option<Value> {
+    let value = match c {
+        ContentBlock::Text { text, .. } => {
+            if text.trim().is_empty() {
+                return None;
             }
+            json!({ "type": "text", "text": text })
         }
+        ContentBlock::Thinking { thinking, replay } => match replay {
+            Some(ri::ThinkingReplay::Signature(s)) => {
+                json!({ "type": "thinking", "thinking": thinking, "signature": s })
+            }
+            // The replay is an OpenAI encrypted item, or it is absent because
+            // the stream ended before the signature arrived. The label stops
+            // Claude from reading the summary as its own prose.
+            _ => {
+                let text = thinking.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                json!({ "type": "text", "text": format!("[thinking: {}]", text) })
+            }
+        },
         ContentBlock::Blob { hash, .. } => match resolved.get(hash) {
             // PDF inline -> document block; everything else inline -> image block.
             Some(media::Resolved::Inline { media_type, b64 }) if media_type == "application/pdf" => json!({
@@ -916,7 +932,7 @@ fn convert_content(c: &ContentBlock, resolved: &media::ResolvedMap) -> Value {
             "type": "tool_use", "id": id, "name": name, "input": input
         }),
         ContentBlock::ToolResult { tool_use_id, content, is_error, .. } => {
-            let content_json: Vec<Value> = content.iter().map(|b| convert_content(b, resolved)).collect();
+            let content_json: Vec<Value> = content.iter().filter_map(|b| convert_content(b, resolved)).collect();
             json!({
                 "type": "tool_result",
                 "tool_use_id": tool_use_id,
@@ -929,7 +945,8 @@ fn convert_content(c: &ContentBlock, resolved: &media::ResolvedMap) -> Value {
             "text": format!("[Error: {}]", message)
         }),
         ContentBlock::Unknown(v) => v.clone(),
-    }
+    };
+    Some(value)
 }
 
 /// Map an Anthropic error response to an `ApiError`. Anthropic's transient
