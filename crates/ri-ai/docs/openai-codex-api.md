@@ -91,33 +91,35 @@ Important behaviors:
 - `client_version` query param is required.
 - Without it, server returns 400 with a missing query-field error.
 
-Probed behavior (2026-02-25):
-- `client_version=0.77.0`: `gpt-5.3-codex` not listed.
-- `client_version=0.98.0`: `gpt-5.3-codex` listed.
-- `client_version=0.120.0`: `gpt-5.3-codex` listed.
-
-This matches open-source Codex metadata that marks `gpt-5.3-codex` with
-`minimal_client_version: 0.98.0`.
-
-### Practical implication for ri
-
-ri can call `gpt-5.3-codex` directly on `/codex/responses` even if an old
-`/codex/models` query would hide it. Discovery and execution are not perfectly
-aligned when emulating older client versions.
+Probed behavior (2026-09-12), ChatGPT `plus` account:
+- The server hides every model whose `minimal_client_version` exceeds the query value.
+  `client_version=0.120.0` returns only a hidden review model; `0.160.0` and anything
+  higher (tested through `9.9.9`) return the full set. Query with a high version.
+- Listed (`visibility: list`), in server priority order, all `context_window: 272000`,
+  `input_modalities: [text, image]`:
+  - `gpt-6-astra` "GPT-6-Astra", min client 0.153.0, efforts low..max (+`ultra` in the catalog)
+  - `gpt-5.6-sol` "GPT-5.6-Sol", min client 0.144.0, efforts low..max (+`ultra`)
+  - `gpt-5.6-terra` "GPT-5.6-Terra", min client 0.144.0, efforts low..max (+`ultra`)
+  - `gpt-5.6-luna` "GPT-5.6-Luna", min client 0.144.0, efforts low..max
+  - `gpt-5.5` "GPT-5.5", min client 0.124.0, efforts low..xhigh
+- Hidden: `gpt-reserve`, `codex-auto-review`.
+- The GPT-5.6 and GPT-6 rows report `max_context_window: 872000` alongside
+  `context_window: 272000`; ri uses 272000.
+- Old ids (`gpt-5.2`, `gpt-5.2-codex`, `gpt-5.3-codex`, `gpt-5.4`) are refused on
+  `/codex/responses` with `The '<id>' model is not supported when using Codex with a ChatGPT account.`
+- `ultra` is not an API effort. `/codex/responses` answers
+  `Invalid value: 'ultra'. Supported values are: 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', and 'max'.`
+  In the Codex CLI source `ReasoningEffort::Ultra` drives a multi-agent mode, not the request.
+- `max` is refused by `gpt-5.5` (`Supported values are: 'none', 'low', 'medium', 'high', and 'xhigh'`)
+  and accepted by the other four.
+- Catalog flags `tool_mode: code_mode_only` and `use_responses_lite: true` on the newer
+  rows govern the Codex CLI's own tool router and an opt-in internal header; plain
+  function tools work on every listed model without either.
 
 ## Models Exposed by ri
 
-`openai_codex.rs` currently registers these models:
-- `gpt-5.2`
-- `gpt-5.2-codex`
-- `gpt-5.3-codex`
-
-Shared model metadata in ri:
-- `reasoning = true`
-- `context_window = 272000`
-- `max_tokens = 128000`
-- cost (`USD / 1M tokens`): input `1.75`, output `14.0`, cache-read `0.175`,
-  cache-write `0.0`
+`openai_codex.rs` registers the five listed models above with the server's display
+names. Each carries a `maximum_reasoning_effort` (`max`, or `xhigh` for `gpt-5.5`).
 
 ## Streaming Request
 
@@ -193,7 +195,7 @@ Mapping:
 - `ThinkingLevel::Low` -> `effort: "low"`
 - `ThinkingLevel::Medium` -> `effort: "medium"`
 - `ThinkingLevel::High` -> `effort: "high"`
-- `ThinkingLevel::XHigh` -> `effort: "xhigh"`
+- `ThinkingLevel::XHigh` -> the model's `maximum_reasoning_effort` (`max`, or `xhigh` on `gpt-5.5`)
 - `ThinkingLevel::Off` -> omit `reasoning`
 
 ## ri Message Conversion

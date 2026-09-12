@@ -119,23 +119,7 @@ impl LlmProvider for OpenAICodexProvider {
     fn name(&self) -> &str { "ChatGPT Codex" }
 
     fn models(&self) -> Vec<Model> {
-        vec![
-            Model {
-                id: "gpt-5.2".into(), name: "GPT-5.2".into(),
-                reasoning: true, context_window: 400_000, max_tokens: 128_000,
-                cost: ModelCost { input: 1.75, output: 14.0, cache_read: 0.175, cache_write: 0.0 },
-            },
-            Model {
-                id: "gpt-5.2-codex".into(), name: "GPT-5.2 Codex".into(),
-                reasoning: true, context_window: 400_000, max_tokens: 128_000,
-                cost: ModelCost { input: 1.75, output: 14.0, cache_read: 0.175, cache_write: 0.0 },
-            },
-            Model {
-                id: "gpt-5.3-codex".into(), name: "GPT-5.3 Codex".into(),
-                reasoning: true, context_window: 400_000, max_tokens: 128_000,
-                cost: ModelCost { input: 1.75, output: 14.0, cache_read: 0.175, cache_write: 0.0 },
-            },
-        ]
+        catalog().into_iter().map(|(model, _)| model).collect()
     }
 
     fn is_authenticated(&self) -> bool {
@@ -258,6 +242,9 @@ impl LlmProvider for OpenAICodexProvider {
     }
 
     async fn stream(&self, opts: RequestOptions) -> Result<EventStream, ApiError> {
+        let caps = capabilities(&opts.model.id).ok_or_else(|| {
+            ApiError::other(format!("'{}' is not in the ChatGPT Codex catalog", opts.model.id))
+        })?;
         let (token, account_id) = self.ensure_valid_token().await
             .map_err(|e| ApiError::other(format!("{e:#}")))?;
 
@@ -267,7 +254,7 @@ impl LlmProvider for OpenAICodexProvider {
 
         let prompt_cache_key = derive_prompt_cache_key(&opts.messages);
         let resolved = resolve_blobs(&opts).await;
-        let body = build_body(&opts, prompt_cache_key.as_deref(), &resolved);
+        let body = build_body(&opts, caps, prompt_cache_key.as_deref(), &resolved);
         let response = send_with_retry(
             &token,
             &account_id,
@@ -279,6 +266,73 @@ impl LlmProvider for OpenAICodexProvider {
         let interpreter = CodexState::new();
         Ok(Box::pin(sse::drive_sse_stream(bytes, interpreter)))
     }
+}
+
+// -- Model catalog --
+
+/// Per-model facts the `Model` struct does not carry.
+#[derive(Clone, Copy)]
+struct Capabilities {
+    /// The highest `reasoning.effort` the model accepts. ri's `XHigh` means
+    /// the ceiling, as it does for Anthropic, so it maps here rather than to
+    /// the literal `xhigh`.
+    maximum_reasoning_effort: &'static str,
+}
+
+/// The models `GET chatgpt.com/backend-api/codex/models` lists for a ChatGPT
+/// account, probed 2026-09-12. Ids and display names are the server's. Every
+/// row was exercised through this provider's request shape, including a
+/// function call. Context windows are the server's `context_window`; the
+/// GPT-5.6 and GPT-6 rows also report a 872k `max_context_window` that this
+/// provider does not opt into. Cost is not published for subscription use;
+/// the figures carry the GPT-5.2 API list price forward as the value proxy.
+fn catalog() -> Vec<(Model, Capabilities)> {
+    let cost = ModelCost { input: 1.75, output: 14.0, cache_read: 0.175, cache_write: 0.0 };
+    vec![
+        (
+            Model {
+                id: "gpt-6-astra".into(), name: "GPT-6 Astra".into(),
+                reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
+            },
+            Capabilities { maximum_reasoning_effort: "max" },
+        ),
+        (
+            Model {
+                id: "gpt-5.6-sol".into(), name: "GPT-5.6 Sol".into(),
+                reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
+            },
+            Capabilities { maximum_reasoning_effort: "max" },
+        ),
+        (
+            Model {
+                id: "gpt-5.6-terra".into(), name: "GPT-5.6 Terra".into(),
+                reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
+            },
+            Capabilities { maximum_reasoning_effort: "max" },
+        ),
+        (
+            Model {
+                id: "gpt-5.6-luna".into(), name: "GPT-5.6 Luna".into(),
+                reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
+            },
+            Capabilities { maximum_reasoning_effort: "max" },
+        ),
+        (
+            Model {
+                id: "gpt-5.5".into(), name: "GPT-5.5".into(),
+                reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
+            },
+            Capabilities { maximum_reasoning_effort: "xhigh" },
+        ),
+    ]
+}
+
+/// Look up the catalog row for one model. Every `RequestOptions.model` is a
+/// `Model` returned verbatim by `registry::resolve`, and `registry::resolve`
+/// returns only rows from `catalog()`. A `None` here therefore means
+/// `registry::resolve` and `catalog()` no longer match.
+fn capabilities(model_id: &str) -> Option<Capabilities> {
+    catalog().into_iter().find(|(m, _)| m.id == model_id).map(|(_, caps)| caps)
 }
 
 // -- Token exchange & refresh --
@@ -509,7 +563,7 @@ fn parse_codex_error(status: u16, body: &str) -> ApiError {
 
 // -- Request body --
 
-fn build_body(opts: &RequestOptions, prompt_cache_key: Option<&str>, resolved: &media::ResolvedMap) -> Value {
+fn build_body(opts: &RequestOptions, caps: Capabilities, prompt_cache_key: Option<&str>, resolved: &media::ResolvedMap) -> Value {
     let messages = build_input_messages(&opts.messages, resolved);
 
     let mut body = json!({
@@ -547,7 +601,7 @@ fn build_body(opts: &RequestOptions, prompt_cache_key: Option<&str>, resolved: &
             ThinkingLevel::Low => "low",
             ThinkingLevel::Medium => "medium",
             ThinkingLevel::High => "high",
-            ThinkingLevel::XHigh => "xhigh",
+            ThinkingLevel::XHigh => caps.maximum_reasoning_effort,
         };
         body["reasoning"] = json!({
             "effort": effort,
