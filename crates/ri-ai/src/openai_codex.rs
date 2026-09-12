@@ -1,7 +1,9 @@
 // OpenAI Codex provider -- ChatGPT subscription access to GPT-5.x models.
 //
 // Uses the OpenAI Responses API via `chatgpt.com/backend-api/codex/responses`.
-// Authentication is OAuth2 PKCE via auth.openai.com with a local HTTP callback.
+// Authentication is OpenAI's device-code flow: the user enters a short code
+// at auth.openai.com from any device while ri polls for approval, so no
+// browser needs to reach the machine running ri.
 // The access token is a JWT embedding a `chatgpt_account_id` claim required
 // as a header on every request.
 //
@@ -15,6 +17,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -32,13 +35,15 @@ use crate::media;
 const BASE_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
-const REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
-const SCOPE: &str = "openid profile email offline_access";
+const DEVICE_USERCODE_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/usercode";
+const DEVICE_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
+const DEVICE_VERIFICATION_URL: &str = "https://auth.openai.com/codex/device";
+const DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
 
-const CALLBACK_PORT: u16 = 1455;
-const CALLBACK_PATH: &str = "/auth/callback";
+/// How long a device code stays claimable. OpenAI does not report the
+/// expiry in the usercode response; this matches the Codex CLI's own cap.
+const DEVICE_POLL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// JWT claim path where OpenAI stores account metadata.
 const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
@@ -59,22 +64,22 @@ fn load_creds() -> Option<Credentials> {
 // -- Provider --
 
 pub struct OpenAICodexProvider {
-    /// PKCE verifier and state live here across the `begin_login` ->
-    /// `complete_login` HTTP round trip. Access tokens and account IDs are
-    /// read fresh from disk via `load_creds` (the account ID is embedded in
+    /// The device code minted by `begin_login`, consumed by
+    /// `complete_device_login`. Access tokens and account IDs are read
+    /// fresh from disk via `load_creds` (the account ID is embedded in
     /// the JWT so re-deriving it is free).
-    login: Mutex<LoginInProgress>,
+    login: Mutex<Option<DeviceLogin>>,
 }
 
-#[derive(Default)]
-struct LoginInProgress {
-    verifier: Option<String>,
-    state: Option<String>,
+struct DeviceLogin {
+    device_auth_id: String,
+    user_code: String,
+    poll_interval: Duration,
 }
 
 impl OpenAICodexProvider {
     pub fn new() -> Self {
-        Self { login: Mutex::new(LoginInProgress::default()) }
+        Self { login: Mutex::new(None) }
     }
 
     /// Return `(access_token, account_id)`. Refreshes under the shared
@@ -142,54 +147,100 @@ impl LlmProvider for OpenAICodexProvider {
     }
 
     async fn begin_login(&self) -> eyre::Result<Option<AuthMethod>> {
-        let verifier = creds::generate_verifier();
-        let challenge = creds::challenge(&verifier);
-        let login_state = creds::generate_verifier();
+        let client = reqwest::Client::builder()
+            .timeout(TOKEN_HTTP_TIMEOUT)
+            .build()?;
+        let response = client
+            .post(DEVICE_USERCODE_URL)
+            .json(&json!({ "client_id": CLIENT_ID }))
+            .send()
+            .await?;
 
-        let mut url = reqwest::Url::parse(AUTHORIZE_URL)?;
-        url.query_pairs_mut()
-            .append_pair("response_type", "code")
-            .append_pair("client_id", CLIENT_ID)
-            .append_pair("redirect_uri", REDIRECT_URI)
-            .append_pair("scope", SCOPE)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("state", &login_state)
-            .append_pair("id_token_add_organizations", "true")
-            .append_pair("codex_cli_simplified_flow", "true")
-            .append_pair("originator", "ri");
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(eyre::eyre!("Device code request failed ({}): {}", status, body));
+        }
 
-        let mut login = self.login.lock().await;
-        login.verifier = Some(verifier);
-        login.state = Some(login_state);
+        let body: Value = response.json().await?;
+        let device_auth_id = body["device_auth_id"].as_str()
+            .ok_or_else(|| eyre::eyre!("Missing device_auth_id in device code response: {}", body))?
+            .to_string();
+        let user_code = body["user_code"].as_str()
+            .ok_or_else(|| eyre::eyre!("Missing user_code in device code response: {}", body))?
+            .to_string();
+        // OpenAI sends the interval as a string ("5"); accept a bare number too.
+        let interval_seconds = match &body["interval"] {
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            Value::Number(n) => n.as_u64(),
+            _ => None,
+        }
+        .ok_or_else(|| eyre::eyre!("Missing interval in device code response: {}", body))?;
 
-        Ok(Some(AuthMethod::LocalCallback {
-            url: url.to_string(),
-            port: CALLBACK_PORT,
-            path: CALLBACK_PATH.to_string(),
+        *self.login.lock().await = Some(DeviceLogin {
+            device_auth_id,
+            user_code: user_code.clone(),
+            poll_interval: Duration::from_secs(interval_seconds.max(1)),
+        });
+
+        Ok(Some(AuthMethod::DeviceCode {
+            verification_uri: DEVICE_VERIFICATION_URL.to_string(),
+            user_code,
         }))
     }
 
-    async fn complete_login(&self, code: &str) -> eyre::Result<()> {
-        let (verifier, login_state) = {
-            let mut login = self.login.lock().await;
-            let v = login.verifier.take()
-                .ok_or_else(|| eyre::eyre!("No login in progress"))?;
-            let s = login.state.take()
-                .ok_or_else(|| eyre::eyre!("No login state"))?;
-            (v, s)
+    async fn complete_login(&self, _response: &str) -> eyre::Result<()> {
+        Err(eyre::eyre!(
+            "ChatGPT Codex logs in by device code approval; there is no code to submit"
+        ))
+    }
+
+    async fn complete_device_login(&self) -> eyre::Result<()> {
+        let login = self.login.lock().await.take()
+            .ok_or_else(|| eyre::eyre!("No login in progress"))?;
+        let client = reqwest::Client::builder()
+            .timeout(TOKEN_HTTP_TIMEOUT)
+            .build()?;
+        let deadline = Instant::now() + DEVICE_POLL_TIMEOUT;
+
+        // 403 means the user has not approved the code yet. The Codex CLI
+        // also keeps polling through 404, so ri does the same.
+        let device_token_response: Value = loop {
+            let response = client
+                .post(DEVICE_TOKEN_URL)
+                .json(&json!({
+                    "device_auth_id": login.device_auth_id,
+                    "user_code": login.user_code,
+                }))
+                .send()
+                .await?;
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            if status.is_success() {
+                break serde_json::from_str(&body)
+                    .map_err(|e| eyre::eyre!("Malformed device token response ({e}): {body}"))?;
+            }
+            if !matches!(status.as_u16(), 403 | 404) {
+                return Err(eyre::eyre!("Device authorization failed ({}): {}", status, body));
+            }
+            if Instant::now() >= deadline {
+                return Err(eyre::eyre!(
+                    "Device code [{}] was not approved within {} minutes",
+                    login.user_code,
+                    DEVICE_POLL_TIMEOUT.as_secs() / 60
+                ));
+            }
+            tokio::time::sleep(login.poll_interval).await;
         };
 
-        let (actual_code, returned_state) = match code.split_once('#') {
-            Some((c, s)) => (c.to_string(), s.to_string()),
-            None => (code.to_string(), login_state.clone()),
-        };
+        // The server mints the PKCE pair for this flow and hands the verifier
+        // back with the code.
+        let authorization_code = device_token_response["authorization_code"].as_str()
+            .ok_or_else(|| eyre::eyre!("Missing authorization_code in device token response: {}", device_token_response))?;
+        let code_verifier = device_token_response["code_verifier"].as_str()
+            .ok_or_else(|| eyre::eyre!("Missing code_verifier in device token response: {}", device_token_response))?;
 
-        if returned_state != login_state {
-            return Err(eyre::eyre!("OAuth state mismatch"));
-        }
-
-        let creds = exchange_code(&actual_code, &verifier).await?;
+        let creds = exchange_code_for_credentials(authorization_code, code_verifier).await?;
         // Validate that we can extract an account ID before persisting, so a
         // malformed JWT surfaces as a login failure rather than a stream error.
         extract_account_id(&creds.access_token)
@@ -235,10 +286,13 @@ impl LlmProvider for OpenAICodexProvider {
 /// Hard cap on any OAuth token HTTP call. Refresh typically completes in
 /// under a second; the cap exists so a stalled endpoint cannot hold the
 /// cross-process refresh lock indefinitely.
-const TOKEN_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const TOKEN_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Exchange an authorization code for tokens. Uses form-urlencoded (not JSON).
-async fn exchange_code(code: &str, verifier: &str) -> eyre::Result<Credentials> {
+/// Exchange the authorization code from an approved device login for
+/// tokens. Uses form-urlencoded (not JSON). The redirect URI must match
+/// the one OpenAI bound the code to, which for device logins is a fixed
+/// page on auth.openai.com.
+async fn exchange_code_for_credentials(authorization_code: &str, code_verifier: &str) -> eyre::Result<Credentials> {
     let client = reqwest::Client::builder()
         .timeout(TOKEN_HTTP_TIMEOUT)
         .build()?;
@@ -247,9 +301,9 @@ async fn exchange_code(code: &str, verifier: &str) -> eyre::Result<Credentials> 
         .form(&[
             ("grant_type", "authorization_code"),
             ("client_id", CLIENT_ID),
-            ("code", code),
-            ("code_verifier", verifier),
-            ("redirect_uri", REDIRECT_URI),
+            ("code", authorization_code),
+            ("code_verifier", code_verifier),
+            ("redirect_uri", DEVICE_REDIRECT_URI),
         ])
         .send()
         .await?;

@@ -26,22 +26,24 @@ Observed 400 responses:
 
 ## Authentication
 
-ri uses OAuth2 Authorization Code + PKCE against OpenAI auth endpoints.
+ri uses OpenAI's device-code flow against the ChatGPT auth service, the same
+flow as `codex login --device-auth`. No browser needs to reach the machine
+running ri.
 
 Auth constants in `openai_codex.rs`:
-- Authorization URL: `https://auth.openai.com/oauth/authorize`
-- Token URL: `https://auth.openai.com/oauth/token`
 - Client ID: `app_EMoamEEZ73f0CkXaXp7hrann`
-- Redirect URI: `http://localhost:1455/auth/callback`
-- Scope: `openid profile email offline_access`
+- User code request: `POST https://auth.openai.com/api/accounts/deviceauth/usercode` with `{"client_id"}`
+  -> `{"device_auth_id", "user_code", "interval"}` (`interval` arrives as a string, seconds)
+- Verification page shown to the user: `https://auth.openai.com/codex/device`
+- Poll: `POST https://auth.openai.com/api/accounts/deviceauth/token` with `{"device_auth_id", "user_code"}`
+  -> 403 `deviceauth_authorization_pending` until approved (404 also treated as pending);
+  200 `{"authorization_code", "code_challenge", "code_verifier"}` once approved
+- Token URL: `https://auth.openai.com/oauth/token`, form-encoded `grant_type=authorization_code`
+  with the server-issued `code_verifier` and `redirect_uri=https://auth.openai.com/deviceauth/callback`
+- Poll timeout: 15 minutes (client-side; the server does not report an expiry)
 
-Authorization request includes:
-- `response_type=code`
-- `code_challenge` + `code_challenge_method=S256`
-- `state=<random>`
-- `id_token_add_organizations=true`
-- `codex_cli_simplified_flow=true`
-- `originator=ri`
+Probed 2026-09-12: the usercode endpoint answers from a GCP datacenter IP without a
+Cloudflare challenge; only the interactive `/oauth/authorize` HTML page is challenged.
 
 ### Token Storage
 

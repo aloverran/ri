@@ -176,6 +176,9 @@ pub enum AuthMethod {
     LocalCallback { url: String, port: u16, path: String },
     /// User types a value into a text field (e.g. API key).
     TextInput { prompt: String, placeholder: String },
+    /// User opens the URL on any device and enters the code; the provider
+    /// polls until the code is approved (e.g. ChatGPT Codex).
+    DeviceCode { verification_uri: String, user_code: String },
 }
 
 /// The trait that LLM providers implement. Used as `dyn LlmProvider`
@@ -202,6 +205,12 @@ pub trait LlmProvider: Send + Sync {
 
     /// Complete a login flow with the code/callback from the user.
     async fn complete_login(&self, response: &str) -> eyre::Result<()>;
+
+    /// Complete a `DeviceCode` login: block until the provider reports the
+    /// code approved, then store credentials.
+    async fn complete_device_login(&self) -> eyre::Result<()> {
+        Err(eyre::eyre!("{} does not log in by device code", self.name()))
+    }
 
     /// Remove stored credentials and clear in-memory auth state.
     async fn logout(&self) -> eyre::Result<()>;
