@@ -324,6 +324,8 @@ Rate-limit detection:
 
 ## Prompt Caching Reverse Engineering (2026-02-25)
 
+The probes below were run against the envelope ri sent in February 2026: a lone `session_id` header and no `thread-id`. The provider now sends `session-id` and `thread-id`, both equal to `prompt_cache_key`; the header names in the tables record what was tested then, not what is sent now.
+
 ### Problem Statement
 
 Observed in ri:
