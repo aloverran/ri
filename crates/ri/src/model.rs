@@ -155,13 +155,17 @@ pub enum Role {
 /// Claude and Gemini produce compact cryptographic signatures (~1-3KB).
 /// OpenAI produces an encrypted JSON blob containing the full reasoning
 /// content (can be hundreds of KB) which must be sent back verbatim.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ThinkingReplay {
     /// Compact cryptographic token (Anthropic `signature`, Gemini `thoughtSignature`).
     Signature(String),
     /// Full encrypted reasoning item JSON (OpenAI). Opaque and large.
     Encrypted(String),
+    /// The opaque `data` of an Anthropic `redacted_thinking` block. The block
+    /// has no readable text; the token is the whole block, and it must go back
+    /// in place with the rest of the turn.
+    Redacted(String),
 }
 
 /// A typed piece of content within a message.
@@ -181,6 +185,22 @@ pub enum ContentBlock {
         /// is an enum rather than a plain string.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replay: Option<ThinkingReplay>,
+        /// The id of the model that produced the block. A replay token is
+        /// meaningful only to its producer and to the models that read that
+        /// producer's blocks, so a provider consults this before sending the
+        /// token back. `None` on blocks written before the field existed; a
+        /// harness fills it from the message's `meta.model` before a request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// The tool set in force from this message onward. The last `Tools` block
+    /// in list order is the declared set; a list with none declares no tools.
+    /// Normally carried by a `Role::System` message, written by the agent loop
+    /// at the point where its executable set stopped matching the declared
+    /// one, so a provider can replay tool changes positionally instead of
+    /// rewriting the head of every request.
+    Tools {
+        tools: Vec<crate::tool::ToolSchema>,
     },
     Blob {
         media_type: String,
@@ -226,7 +246,12 @@ impl ContentBlock {
     }
 
     pub fn thinking(s: impl Into<String>) -> Self {
-        ContentBlock::Thinking { thinking: s.into(), replay: None }
+        ContentBlock::Thinking { thinking: s.into(), replay: None, model: None }
+    }
+
+    /// A declaration of the tool set in force from this point onward.
+    pub fn tools(tools: Vec<crate::tool::ToolSchema>) -> Self {
+        ContentBlock::Tools { tools }
     }
 
     /// A reference to a binary blob in the content-addressed store. Carries
@@ -338,6 +363,12 @@ impl ContentBlock {
                 let body = truncate_with_ellipsis(message, SUMMARY_WIDTH - tag.len());
                 format!("{tag}{body}")
             }
+            ContentBlock::Tools { tools } => {
+                let tag = "[tools] ";
+                let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+                let body = if names.is_empty() { "(none)".to_string() } else { names.join(", ") };
+                format!("{tag}{}", truncate_with_ellipsis(&body, SUMMARY_WIDTH - tag.len()))
+            }
             ContentBlock::Unknown(v) => {
                 truncate_with_ellipsis(&v.to_string(), SUMMARY_WIDTH)
             }
@@ -353,20 +384,34 @@ fn display_block(out: &mut String, block: &ContentBlock) {
             out.push_str(text);
             out.push('\n');
         }
-        ContentBlock::Thinking { thinking, replay } => {
+        ContentBlock::Thinking { thinking, replay, model } => {
             out.push_str("--- thinking ---\n");
             out.push_str(thinking);
             out.push('\n');
+            let producer = model.as_deref().map(|m| format!(" by {m}")).unwrap_or_default();
             match replay {
                 Some(ThinkingReplay::Signature(s)) => {
                     let size = format_byte_size(s.len());
-                    out.push_str(&format!("(replay: signature, {})\n", size));
+                    out.push_str(&format!("(replay: signature{producer}, {})\n", size));
                 }
                 Some(ThinkingReplay::Encrypted(s)) => {
                     let size = format_byte_size(s.len());
-                    out.push_str(&format!("(replay: encrypted, {} -- not shown)\n", size));
+                    out.push_str(&format!("(replay: encrypted{producer}, {} -- not shown)\n", size));
+                }
+                Some(ThinkingReplay::Redacted(s)) => {
+                    let size = format_byte_size(s.len());
+                    out.push_str(&format!("(replay: redacted{producer}, {} -- not shown)\n", size));
                 }
                 None => {}
+            }
+        }
+        ContentBlock::Tools { tools } => {
+            out.push_str("--- tools ---\n");
+            if tools.is_empty() {
+                out.push_str("(none)\n");
+            }
+            for t in tools {
+                out.push_str(&format!("{}: {}\n", t.name, t.description));
             }
         }
         ContentBlock::Blob { media_type, size, .. } => {
@@ -458,6 +503,24 @@ pub fn complete_tool_pairs<'a>(messages: &'a [Message]) -> HashSet<&'a str> {
     }
 
     calls.intersection(&results).copied().collect()
+}
+
+/// The tool set in force at the end of a message list: the tools of the last
+/// [`ContentBlock::Tools`] block in list order, or none when no message
+/// declares any. Each declaration states the whole set, so this is a lookup,
+/// not an accumulation. Providers send this set to a model that takes tools
+/// only at the head of a request; the agent loop compares it with its
+/// executable set to decide whether to declare again.
+pub fn declared_tools(messages: &[Message]) -> Vec<crate::tool::ToolSchema> {
+    messages
+        .iter()
+        .rev()
+        .flat_map(|m| m.content.iter().rev())
+        .find_map(|b| match b {
+            ContentBlock::Tools { tools } => Some(tools.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// An immutable object: an ordered list of message references, parent

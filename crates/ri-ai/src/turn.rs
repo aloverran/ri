@@ -2,14 +2,11 @@
 //!
 //! `Turn` wraps the provider's event stream and an internal `StreamAccumulator`.
 //! The caller polls events with `next()` (for real-time display or logging),
-//! then calls `finish()` to extract the completed content blocks and usage.
+//! then calls `finish()` to extract the completed reply.
 
 use futures::StreamExt;
 use tracing::Instrument;
-use ri::{
-    ApiError, ContentBlock, EventStream, LlmProvider, RequestOptions,
-    StreamAccumulator, StreamEvent, Usage,
-};
+use ri::{ApiError, EventStream, LlmProvider, Reply, RequestOptions, StreamAccumulator, StreamEvent};
 
 /// A single LLM turn in progress.
 ///
@@ -37,10 +34,11 @@ impl Turn {
             provider = provider.id(),
             model = %opts.model.id,
         );
+        let model = opts.model.id.clone();
         let stream = provider.stream(opts).instrument(span.clone()).await?;
         Ok(Self {
             stream,
-            acc: StreamAccumulator::new(),
+            acc: StreamAccumulator::new(model),
             span,
         })
     }
@@ -55,12 +53,12 @@ impl Turn {
         Some(item)
     }
 
-    /// Consume the turn and return the accumulated content blocks and usage.
-    /// Call after the stream is exhausted (next() returned None).
-    pub fn finish(self) -> (Vec<ContentBlock>, Option<Usage>) {
+    /// Consume the turn and return the accumulated reply. Call after the
+    /// stream is exhausted (next() returned None).
+    pub fn finish(self) -> Reply {
         let span = self.span;
-        let (content, usage) = self.acc.finish();
-        if let Some(ref u) = usage {
+        let reply = self.acc.finish();
+        if let Some(ref u) = reply.usage {
             tracing::info!(
                 parent: &span,
                 "Turn complete ({} in, {} out, {} cache read, {} cache write)",
@@ -68,6 +66,20 @@ impl Turn {
                 u.cache_read_tokens, u.cache_write_tokens,
             );
         }
-        (content, usage)
+        for d in &reply.deviations {
+            let site = match d.block {
+                Some(b) => format!("[{}] block {}", d.message, b),
+                None => format!("[{}]", d.message),
+            };
+            match d.by {
+                ri::Side::Server => tracing::warn!(
+                    parent: &span, "the API changed the input at {}: {:?}", site, d.kind
+                ),
+                ri::Side::Client => tracing::debug!(
+                    parent: &span, "the provider changed the input at {}: {:?}", site, d.kind
+                ),
+            }
+        }
+        reply
     }
 }

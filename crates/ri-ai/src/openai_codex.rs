@@ -8,26 +8,33 @@
 // as a header on every request.
 //
 // The Responses API differs from Chat Completions:
-//   - System prompt goes in `instructions`, not in messages
 //   - Messages use `input` array with typed items (input_text, function_call, etc.)
+//   - The system prompt and the tool set go in the top-level `instructions`
+//     and `tools` fields on `gpt-5.5`, and in the first two `input` items on
+//     the Responses-Lite models
 //   - Reasoning is encrypted; the full item JSON is stored as a "signature"
 //     and replayed verbatim on future requests
 //   - SSE events carry their type inside the JSON `data` payload, not in `event:`
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use ri::{
-    ApiError, AuthMethod, ContentBlock, EventStream, LlmProvider, Message, Model, ModelCost,
-    RequestOptions, Role, StreamEvent, ThinkingLevel, Usage,
+    ApiError, AuthMethod, ContentBlock, Deviation, DeviationKind, DropReason, EventStream,
+    LlmProvider, Message, Model, ModelCost, RequestOptions, Role, Side, StreamEvent, ThinkingLevel,
+    ThinkingReplay, ToolSchema, Usage,
 };
 use crate::sse::{self, SseEvent, SseInterpreter};
 use crate::creds::{self, Credentials};
 use crate::media;
+use crate::projection;
 
 // -- Constants --
 
@@ -251,40 +258,52 @@ impl LlmProvider for OpenAICodexProvider {
             return Err(ApiError::other("Not authenticated with OpenAI Codex"));
         }
 
-        let prompt_cache_key = derive_prompt_cache_key(&opts.messages);
+        let cache_key = prompt_cache_key(&opts.messages);
         let resolved = resolve_blobs(&opts).await;
-        let body = build_body(&opts, caps, prompt_cache_key.as_deref(), &resolved);
+        let projection = project(&opts, caps, &cache_key, &resolved);
         let response = send_with_retry(
             &token,
             &account_id,
-            &body,
-            prompt_cache_key.as_deref(),
+            caps,
+            &projection.body,
+            &cache_key,
         ).await?;
 
         let bytes = response.bytes_stream();
-        let interpreter = CodexState::new();
-        Ok(Box::pin(sse::drive_sse_stream(bytes, interpreter)))
+        let made_before_sending = futures::stream::iter(
+            projection.deviations.into_iter().map(|d| Ok(StreamEvent::Deviation(d))),
+        );
+        Ok(Box::pin(made_before_sending.chain(sse::drive_sse_stream(bytes, CodexState::new()))))
     }
 }
-
-// -- Model catalog --
 
 /// Per-model facts the `Model` struct does not carry.
 #[derive(Clone, Copy)]
 struct Capabilities {
     /// The highest `reasoning.effort` the model accepts. ri's `XHigh` means
     /// the ceiling, as it does for Anthropic, so it maps here rather than to
-    /// the literal `xhigh`.
+    /// the literal `xhigh`. The `ultra` effort above it is a multi-agent
+    /// delegation mode, not a depth, and is never sent.
     maximum_reasoning_effort: &'static str,
+    /// Whether the model reads the Responses-Lite request shape: the system
+    /// prompt and the tool set as the first `input` items instead of the
+    /// top-level `instructions` and `tools` fields, reasoning carried across
+    /// every turn, and one tool call at a time.
+    responses_lite: bool,
 }
 
 /// The models `GET chatgpt.com/backend-api/codex/models` lists for a ChatGPT
-/// account, probed 2026-09-12. Ids and display names are the server's. Every
+/// account, probed 2026-09-23. Ids and display names are the server's. Every
 /// row was exercised through this provider's request shape, including a
 /// function call. Context windows are the server's `context_window`; the
 /// GPT-5.6 and GPT-6 rows also report a 872k `max_context_window` that this
 /// provider does not opt into. Cost is not published for subscription use;
 /// the figures carry the GPT-5.2 API list price forward as the value proxy.
+///
+/// `responses_lite` is the server's own `use_responses_lite` flag: true for
+/// every GPT-6 and GPT-5.6 row, false for GPT-5.5. The server also lists the
+/// hidden rows `gpt-reserve` and `codex-auto-review`, which are Codex's own
+/// internal models rather than models to offer.
 fn catalog() -> Vec<(Model, Capabilities)> {
     let cost = ModelCost { input: 1.75, output: 14.0, cache_read: 0.175, cache_write: 0.0 };
     vec![
@@ -293,35 +312,49 @@ fn catalog() -> Vec<(Model, Capabilities)> {
                 id: "gpt-6-astra".into(), name: "GPT-6 Astra".into(),
                 reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
             },
-            Capabilities { maximum_reasoning_effort: "max" },
+            Capabilities { maximum_reasoning_effort: "max", responses_lite: true },
+        ),
+        (
+            Model {
+                id: "gpt-6-sol".into(), name: "GPT-6 Sol".into(),
+                reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
+            },
+            Capabilities { maximum_reasoning_effort: "max", responses_lite: true },
+        ),
+        (
+            Model {
+                id: "gpt-6-luna".into(), name: "GPT-6 Luna".into(),
+                reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
+            },
+            Capabilities { maximum_reasoning_effort: "max", responses_lite: true },
         ),
         (
             Model {
                 id: "gpt-5.6-sol".into(), name: "GPT-5.6 Sol".into(),
                 reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
             },
-            Capabilities { maximum_reasoning_effort: "max" },
+            Capabilities { maximum_reasoning_effort: "max", responses_lite: true },
         ),
         (
             Model {
                 id: "gpt-5.6-terra".into(), name: "GPT-5.6 Terra".into(),
                 reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
             },
-            Capabilities { maximum_reasoning_effort: "max" },
+            Capabilities { maximum_reasoning_effort: "max", responses_lite: true },
         ),
         (
             Model {
                 id: "gpt-5.6-luna".into(), name: "GPT-5.6 Luna".into(),
                 reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
             },
-            Capabilities { maximum_reasoning_effort: "max" },
+            Capabilities { maximum_reasoning_effort: "max", responses_lite: true },
         ),
         (
             Model {
                 id: "gpt-5.5".into(), name: "GPT-5.5".into(),
                 reasoning: true, context_window: 272_000, max_tokens: 128_000, cost: cost.clone(),
             },
-            Capabilities { maximum_reasoning_effort: "xhigh" },
+            Capabilities { maximum_reasoning_effort: "xhigh", responses_lite: false },
         ),
     ]
 }
@@ -443,11 +476,17 @@ fn is_retryable(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
+/// Send one request, retrying the transient failures. The envelope is the
+/// Codex CLI's: no `OpenAI-Beta` (the header the HTTP path no longer carries),
+/// the prompt cache key in both `session-id` and `thread-id` (ChatGPT derives
+/// its cache affinity from them), and the Responses-Lite opt-in on the models
+/// that read that request shape.
 async fn send_with_retry(
     token: &str,
     account_id: &str,
+    caps: Capabilities,
     body: &Value,
-    session_id: Option<&str>,
+    cache_key: &str,
 ) -> Result<reqwest::Response, ApiError> {
     let client = reqwest::Client::new();
     let body_str = body.to_string();
@@ -460,14 +499,18 @@ async fn send_with_retry(
             .post(BASE_URL)
             .header("authorization", format!("Bearer {}", token))
             .header("chatgpt-account-id", account_id)
-            .header("OpenAI-Beta", "responses=experimental")
             .header("originator", "ri")
             .header("user-agent", "ri")
             .header("accept", "text/event-stream")
             .header("content-type", "application/json");
 
-        if let Some(id) = session_id.filter(|s| !s.is_empty()) {
-            request = request.header("session_id", id);
+        if !cache_key.is_empty() {
+            request = request
+                .header("session-id", cache_key)
+                .header("thread-id", cache_key);
+        }
+        if caps.responses_lite {
+            request = request.header("x-openai-internal-codex-responses-lite", "true");
         }
 
         let result = request
@@ -560,38 +603,87 @@ fn parse_codex_error(status: u16, body: &str) -> ApiError {
     }
 }
 
-// -- Request body --
+// -- Request projection --
 
-fn build_body(opts: &RequestOptions, caps: Capabilities, prompt_cache_key: Option<&str>, resolved: &media::ResolvedMap) -> Value {
-    let messages = build_input_messages(&opts.messages, resolved);
+/// A context projected onto one Responses request: the body to send, and the
+/// deviations the projection made on the way. The API reports nothing about
+/// the input it received, so every deviation here is the client's own.
+struct Projection {
+    body: Value,
+    deviations: Vec<Deviation>,
+}
+
+/// Project a context onto the Responses API.
+///
+/// A Responses-Lite model takes its system prompt and its tool set as the
+/// first two items of `input`; `gpt-5.5` takes them in the top-level
+/// `instructions` and `tools` fields. Either way the leading run of system
+/// messages is the system prompt, and every later system message goes in
+/// place as a `developer` message. A later `Tools` declaration rides in place
+/// as an `additional_tools` item while the set only grows; `additional_tools`
+/// cannot retract a tool, so a declaration that drops one sends the set in
+/// force at the end of the context at the head instead, and each displaced
+/// declaration is reported.
+fn project(
+    opts: &RequestOptions,
+    caps: Capabilities,
+    cache_key: &str,
+    resolved: &media::ResolvedMap,
+) -> Projection {
+    let (leading, rest) = projection::split_leading_system(&opts.messages);
+    let ids = ItemIds::new(cache_key);
+    let head_tools = ri::declared_tools(leading);
+    let positional_tools = caps.responses_lite && declarations_only_add(&head_tools, rest);
+
+    let mut wire = Wire {
+        caps,
+        complete: ri::complete_tool_pairs(&opts.messages),
+        resolved,
+        ids: &ids,
+        positional_tools,
+        in_force: head_tools.clone(),
+        input: Vec::new(),
+        deviations: Vec::new(),
+    };
+
+    let system = projection::joined_text(leading);
+    let declared = ri::declared_tools(&opts.messages);
+    if caps.responses_lite {
+        let head = if positional_tools { &head_tools } else { &declared };
+        wire.input.push(ids.additional_tools(head));
+        if !system.is_empty() {
+            wire.input.push(ids.developer_message(&system));
+        }
+    }
+    for msg in rest {
+        wire.push(msg);
+    }
 
     let mut body = json!({
         "model": opts.model.id,
         "store": false,
         "stream": true,
-        "instructions": opts.system_text(),
-        "input": messages,
+        "input": wire.input,
         "text": { "verbosity": "medium" },
         "include": ["reasoning.encrypted_content"],
         "tool_choice": "auto",
-        "parallel_tool_calls": true,
+        // A Responses-Lite model takes one tool call per turn; gpt-5.5 takes
+        // as many as it asks for.
+        "parallel_tool_calls": !caps.responses_lite,
     });
 
-    if !opts.tools.is_empty() {
-        let tools: Vec<Value> = opts.tools.iter().map(|t| {
-            json!({
-                "type": "function",
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters,
-                "strict": Value::Null,
-            })
-        }).collect();
-        body["tools"] = json!(tools);
+    if !caps.responses_lite {
+        if !system.is_empty() {
+            body["instructions"] = json!(system);
+        }
+        if !declared.is_empty() {
+            let tools: Vec<Value> = declared.iter().map(function_json).collect();
+            body["tools"] = json!(tools);
+        }
     }
 
-    if let Some(key) = prompt_cache_key.filter(|s| !s.is_empty()) {
-        body["prompt_cache_key"] = json!(key);
+    if !cache_key.is_empty() {
+        body["prompt_cache_key"] = json!(cache_key);
     }
 
     if opts.thinking != ThinkingLevel::Off && opts.model.reasoning {
@@ -602,35 +694,398 @@ fn build_body(opts: &RequestOptions, caps: Capabilities, prompt_cache_key: Optio
             ThinkingLevel::High => "high",
             ThinkingLevel::XHigh => caps.maximum_reasoning_effort,
         };
-        body["reasoning"] = json!({
-            "effort": effort,
-            "summary": "auto",
-        });
+        let mut reasoning = json!({ "effort": effort, "summary": "auto" });
+        if caps.responses_lite {
+            // The reasoning of every earlier turn, not just this one. A model
+            // without Responses-Lite takes the server's `current_turn`.
+            reasoning["context"] = json!("all_turns");
+        }
+        body["reasoning"] = reasoning;
     }
 
-    body
+    Projection { body, deviations: wire.deviations }
 }
 
-/// Derive a stable cache key for a conversation from the earliest non-system message.
-///
-/// Codex prompt caching benefits from a stable `prompt_cache_key` and matching
-/// `session_id` header across turns. We use the first non-system message ID as a
-/// deterministic per-conversation anchor.
-fn derive_prompt_cache_key(messages: &[Message]) -> Option<String> {
+/// The request's `prompt_cache_key`, which the `session-id` and `thread-id`
+/// headers repeat: ChatGPT derives a request's cache affinity from it. The
+/// first non-system message's id anchors it, because that message is the
+/// one a context keeps as it grows.
+fn prompt_cache_key(messages: &[Message]) -> String {
     messages
         .iter()
         .find(|m| m.role != Role::System)
         .or_else(|| messages.first())
         .map(|m| m.id.to_string())
+        .unwrap_or_default()
 }
 
-// -- Message conversion (ri messages -> Responses API input) --
+/// Whether every `Tools` declaration after the leading system run only adds
+/// to the set in force before it. An `additional_tools` item adds tools to
+/// the conversation and cannot retract one or redefine one (verified against
+/// the live API: a later item naming a different set leaves the earlier tools
+/// callable), so a narrowing declaration cannot go in place.
+fn declarations_only_add(head: &[ToolSchema], rest: &[Message]) -> bool {
+    let mut in_force = head;
+    for declared in rest
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::Tools { tools } => Some(tools),
+            _ => None,
+        })
+    {
+        if !in_force.iter().all(|t| declared.contains(t)) {
+            return false;
+        }
+        in_force = declared;
+    }
+    true
+}
+
+/// The ids of the items this provider writes at the head of every request.
+/// Those items are rebuilt from the context each time, so each id is a UUID v5
+/// over the prompt cache key and the item's own payload: a retry of the same
+/// request writes the same ids and the server's prompt cache still matches.
+struct ItemIds {
+    namespace: Uuid,
+}
+
+impl ItemIds {
+    fn new(cache_key: &str) -> Self {
+        Self { namespace: Uuid::new_v5(&Uuid::NAMESPACE_OID, cache_key.as_bytes()) }
+    }
+
+    /// The tool set as an `additional_tools` item, the only place a
+    /// Responses-Lite model reads tools.
+    fn additional_tools(&self, tools: &[ToolSchema]) -> Value {
+        let tools = lite_tools_json(tools);
+        json!({
+            "type": "additional_tools",
+            "id": self.id("at", &tools),
+            "role": "developer",
+            "tools": tools,
+        })
+    }
+
+    /// The system prompt as a `developer` message, where a Responses-Lite
+    /// model reads it.
+    fn developer_message(&self, text: &str) -> Value {
+        json!({
+            "type": "message",
+            "id": self.id("msg", &json!(text)),
+            "role": "developer",
+            "content": [{ "type": "input_text", "text": text }],
+        })
+    }
+
+    fn id(&self, prefix: &str, payload: &Value) -> String {
+        format!("{}_{}", prefix, Uuid::new_v5(&self.namespace, payload.to_string().as_bytes()))
+    }
+}
+
+/// A tool set as a Responses-Lite model reads it: one `namespace` tool holding
+/// every function, which is what the Codex CLI sends to the ChatGPT backend.
+/// An empty set sends no namespace at all, because a namespace with no tools
+/// is a 400.
+fn lite_tools_json(tools: &[ToolSchema]) -> Value {
+    if tools.is_empty() {
+        return json!([]);
+    }
+    let functions: Vec<Value> = tools.iter().map(function_json).collect();
+    json!([{ "type": "namespace", "name": "functions", "description": "", "tools": functions }])
+}
+
+/// The wire form of one function tool, the same object in the top-level
+/// `tools` array and inside a namespace.
+fn function_json(t: &ToolSchema) -> Value {
+    json!({
+        "type": "function",
+        "name": t.name,
+        "description": t.description,
+        "parameters": t.parameters,
+        "strict": false,
+    })
+}
+
+/// The context's messages, one at a time, turned into Responses items.
+///
+/// The API's `input` is a flat list of items rather than a list of messages,
+/// so a message's blocks are walked in order and each one either joins the
+/// message item being built or closes it and becomes an item of its own.
+struct Wire<'a> {
+    caps: Capabilities,
+    /// The tool call ids with both a call and a result. Only those two can go
+    /// as protocol; a half of a pair goes as text.
+    complete: HashSet<&'a str>,
+    resolved: &'a media::ResolvedMap,
+    ids: &'a ItemIds,
+    /// Whether a `Tools` block after the leading run goes in place.
+    positional_tools: bool,
+    /// The tool set the request has declared so far, against which the next
+    /// declaration's additions are read.
+    in_force: Vec<ToolSchema>,
+    input: Vec<Value>,
+    deviations: Vec<Deviation>,
+}
+
+impl Wire<'_> {
+    fn push(&mut self, msg: &Message) {
+        // A system message carries the operator's authority, which this API
+        // spells `developer`; everything else that is not the assistant's own
+        // output is the user's turn.
+        let role = if msg.role == Role::System { "developer" } else { "user" };
+        let mut pending: Vec<Value> = Vec::new();
+
+        for (b, block) in msg.content.iter().enumerate() {
+            match block {
+                ContentBlock::Text { text, sig } if msg.role == Role::Assistant => {
+                    self.flush(role, &mut pending);
+                    self.input.push(assistant_message_json(text, sig.as_deref()));
+                }
+                ContentBlock::Text { text, .. } => {
+                    if !text.is_empty() {
+                        pending.push(json!({ "type": "input_text", "text": text }));
+                    }
+                }
+                ContentBlock::Blob { hash, .. } => {
+                    match self.resolved.get(hash) {
+                        Some(media::Resolved::Inline { media_type, b64 }) if msg.role != Role::Assistant => {
+                            pending.push(self.image_item(media_type, b64));
+                        }
+                        // A placeholder, a Files-API reference this provider
+                        // does not use, a blob that failed to read, or an
+                        // image in the assistant's own turn, where this API
+                        // takes text alone.
+                        resolved => {
+                            let text = match resolved {
+                                Some(media::Resolved::Placeholder(t)) => t.clone(),
+                                _ => block.as_text_or_placeholder(),
+                            };
+                            self.deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
+                            if msg.role == Role::Assistant {
+                                self.flush(role, &mut pending);
+                                self.input.push(assistant_message_json(&text, None));
+                            } else {
+                                pending.push(json!({ "type": "input_text", "text": text }));
+                            }
+                        }
+                    }
+                }
+                ContentBlock::Thinking { thinking, replay, model } => {
+                    match wire_thinking(msg.role, thinking, replay.as_ref(), model.as_deref()) {
+                        WireThinking::Native(item) => {
+                            self.flush(role, &mut pending);
+                            self.input.push(item);
+                        }
+                        WireThinking::Text(text) => {
+                            self.deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText });
+                            if msg.role == Role::Assistant {
+                                self.flush(role, &mut pending);
+                                self.input.push(assistant_message_json(&text, None));
+                            } else {
+                                pending.push(json!({ "type": "input_text", "text": text }));
+                            }
+                        }
+                        WireThinking::Drop(reason) => {
+                            self.deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason } });
+                        }
+                    }
+                }
+                ContentBlock::ToolUse { id, name, input, .. } => {
+                    self.flush(role, &mut pending);
+                    if self.complete.contains(id.as_str()) {
+                        self.input.push(json!({
+                            "type": "function_call",
+                            "call_id": id,
+                            "name": name,
+                            "arguments": serde_json::to_string(input).unwrap_or_default(),
+                        }));
+                    } else {
+                        self.deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolCallDemotedToText });
+                        if let Some(text) = block.tool_as_text() {
+                            self.input.push(assistant_message_json(&text, None));
+                        }
+                    }
+                }
+                ContentBlock::ToolResult { tool_use_id, content, .. } => {
+                    self.flush(role, &mut pending);
+                    if self.complete.contains(tool_use_id.as_str()) {
+                        let output = self.tool_output(msg, b, content);
+                        self.input.push(json!({
+                            "type": "function_call_output",
+                            "call_id": tool_use_id,
+                            "output": output,
+                        }));
+                    } else {
+                        self.deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolResultDemotedToText });
+                        if let Some(text) = block.tool_as_text() {
+                            self.input.push(json!({
+                                "type": "message",
+                                "role": "user",
+                                "content": [{ "type": "input_text", "text": text }],
+                            }));
+                        }
+                    }
+                }
+                ContentBlock::Tools { tools } => {
+                    if !self.positional_tools {
+                        self.deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolsHoisted });
+                        continue;
+                    }
+                    let added: Vec<ToolSchema> = tools
+                        .iter()
+                        .filter(|t| !self.in_force.contains(t))
+                        .cloned()
+                        .collect();
+                    self.in_force = tools.clone();
+                    if !added.is_empty() {
+                        self.flush(role, &mut pending);
+                        self.input.push(self.ids.additional_tools(&added));
+                    }
+                }
+                // An error block is a note for the operator, never model input.
+                ContentBlock::Error { .. } => {}
+                ContentBlock::Unknown(value) => {
+                    tracing::debug!("a block of an unknown type was left out of the Codex request: {}", value);
+                }
+            }
+        }
+
+        self.flush(role, &mut pending);
+    }
+
+    /// Close the message item being built, if any content reached it.
+    fn flush(&mut self, role: &str, pending: &mut Vec<Value>) {
+        if pending.is_empty() {
+            return;
+        }
+        self.input.push(json!({
+            "type": "message",
+            "role": role,
+            "content": std::mem::take(pending),
+        }));
+    }
+
+    /// The `output` of one tool result: a bare string for a text-only result,
+    /// and an array of content items when the result carries an image this
+    /// model reads.
+    fn tool_output(&mut self, msg: &Message, block: usize, content: &[ContentBlock]) -> Value {
+        let mut images: Vec<Value> = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
+        for inner in content {
+            match inner {
+                ContentBlock::Blob { hash, .. } => match self.resolved.get(hash) {
+                    Some(media::Resolved::Inline { media_type, b64 }) => {
+                        images.push(self.image_item(media_type, b64));
+                    }
+                    resolved => {
+                        let text = match resolved {
+                            Some(media::Resolved::Placeholder(t)) => t.clone(),
+                            _ => inner.as_text_or_placeholder(),
+                        };
+                        self.deviations.push(Deviation { message: msg.id.clone(), block: Some(block), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
+                        parts.push(text);
+                    }
+                },
+                other => parts.push(other.as_text_or_placeholder()),
+            }
+        }
+
+        let text = parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("\n");
+        if images.is_empty() {
+            // The API rejects an empty string, and an empty result still has
+            // to read as one.
+            return json!(if text.is_empty() { "(empty)" } else { text.as_str() });
+        }
+        let mut items: Vec<Value> = Vec::new();
+        if !text.is_empty() {
+            items.push(json!({ "type": "input_text", "text": text }));
+        }
+        items.extend(images);
+        json!(items)
+    }
+
+    /// One inline image. A Responses-Lite model takes no `detail`, as the
+    /// Codex CLI strips it there.
+    fn image_item(&self, media_type: &str, b64: &str) -> Value {
+        let mut item = json!({
+            "type": "input_image",
+            "image_url": format!("data:{};base64,{}", media_type, b64),
+        });
+        if !self.caps.responses_lite {
+            item["detail"] = json!("auto");
+        }
+        item
+    }
+}
+
+/// The wire form of one assistant text item. The block's `sig` is the id the
+/// API gave the item when it produced it, so replaying it keeps the item's
+/// identity across turns; a signature from another provider is not an id here
+/// and is left off.
+fn assistant_message_json(text: &str, sig: Option<&str>) -> Value {
+    let mut item = json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": text, "annotations": [] }],
+        "status": "completed",
+    });
+    if let Some(id) = sig.filter(|s| s.starts_with("msg_")) {
+        item["id"] = json!(id);
+    }
+    item
+}
+
+/// How one thinking block goes to the model.
+enum WireThinking {
+    /// The reasoning item itself, replayed verbatim.
+    Native(Value),
+    /// The summary as labeled text; the encrypted item stays home.
+    Text(String),
+    /// Nothing: no item this model can read and no text to show.
+    Drop(DropReason),
+}
+
+/// Decide the wire form of a thinking block. An OpenAI reasoning item is
+/// replayed to any model of this catalog -- the server decides for itself
+/// whether an item from one model still reads on another. A block from Claude
+/// or Gemini carries a signature this API cannot read, and thinking inside a
+/// user-role message is not the assistant's turn, so both go as text.
+fn wire_thinking(
+    role: Role,
+    thinking: &str,
+    replay: Option<&ThinkingReplay>,
+    producer: Option<&str>,
+) -> WireThinking {
+    let as_text = || match projection::thinking_as_text(thinking) {
+        Some(text) => WireThinking::Text(text),
+        None => WireThinking::Drop(DropReason::TokenAbsent),
+    };
+    if role != Role::Assistant {
+        return as_text();
+    }
+    let Some(ThinkingReplay::Encrypted(item)) = replay else {
+        return as_text();
+    };
+    if !producer.is_some_and(|p| p.starts_with("gpt-")) {
+        return as_text();
+    }
+    match serde_json::from_str::<Value>(item) {
+        Ok(item) => WireThinking::Native(item),
+        Err(e) => {
+            tracing::warn!("a stored reasoning item is not JSON and was sent as text instead: {}", e);
+            as_text()
+        }
+    }
+}
+
+// -- Blob resolution --
 
 /// Capability-aware resolution pass. These models read png/jpeg/webp/gif images
-/// inline (as a data-URL); audio/pdf/video, an unsupported image format, or an
-/// over-cap image becomes a surfaced placeholder. The accepted set and the 20 MB
-/// cap are OpenAI's documented limits -- not verified against the live API here
-/// (no credentials), unlike the Anthropic and Gemini sets.
+/// inline (as a data-URL), in a user message or inside a tool result, which a
+/// live probe on 2026-09-23 confirmed; audio/pdf/video, an unsupported image
+/// format, or an over-cap image becomes a surfaced placeholder. The accepted
+/// set and the 20 MB cap are OpenAI's documented limits.
 const OPENAI_ACCEPTED_IMAGE: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
 const OPENAI_IMAGE_LIMIT: u64 = 20 * 1024 * 1024;
 
@@ -659,160 +1114,6 @@ async fn resolve_blobs(opts: &RequestOptions) -> media::ResolvedMap {
         map.insert(hash, resolved);
     }
     map
-}
-
-fn build_input_messages(messages: &[Message], resolved: &media::ResolvedMap) -> Vec<Value> {
-    let mut input: Vec<Value> = Vec::new();
-    let mut text_block_counter = 0usize;
-
-    // Only emit structured tool protocol (function_call / function_call_output)
-    // for complete call+result pairs. Orphaned tool blocks are skipped -- the
-    // Codex API returns 400 if it sees a function_call without a matching output.
-    let complete = ri::complete_tool_pairs(messages);
-
-    for msg in messages {
-        if msg.role == Role::System { continue; }
-
-        match msg.role {
-            Role::User => {
-                let content: Vec<Value> = msg.content.iter().filter_map(|block| {
-                    match block {
-                        ContentBlock::Text { text, .. } => {
-                            Some(json!({ "type": "input_text", "text": text }))
-                        }
-                        ContentBlock::Blob { hash, .. } => match resolved.get(hash) {
-                            Some(media::Resolved::Inline { media_type, b64 }) => {
-                                Some(json!({
-                                    "type": "input_image",
-                                    "detail": "auto",
-                                    "image_url": format!("data:{};base64,{}", media_type, b64),
-                                }))
-                            }
-                            Some(media::Resolved::Placeholder(t)) => {
-                                Some(json!({ "type": "input_text", "text": t }))
-                            }
-                            // FileUri isn't an OpenAI concept here; missing degrades
-                            // to descriptive text. Surface, never drop.
-                            Some(media::Resolved::FileUri { .. }) | None => {
-                                Some(json!({ "type": "input_text", "text": block.as_text_or_placeholder() }))
-                            }
-                        },
-                        _ => None,
-                    }
-                }).collect();
-
-                if !content.is_empty() {
-                    input.push(json!({ "role": "user", "content": content }));
-                }
-            }
-
-            Role::Assistant => {
-                for block in &msg.content {
-                    match block {
-                        ContentBlock::Thinking { replay, .. } => {
-                            // Reasoning blocks: replay the stored encrypted blob.
-                            // If no replay data, skip -- we can't fabricate encrypted reasoning.
-                            if let Some(ri::ThinkingReplay::Encrypted(blob)) = replay {
-                                if let Ok(item) = serde_json::from_str::<Value>(blob) {
-                                    input.push(item);
-                                }
-                            }
-                        }
-                        ContentBlock::Text { text, .. } => {
-                            let msg_id = format!("msg_{}", text_block_counter);
-                            text_block_counter += 1;
-                            input.push(json!({
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [{ "type": "output_text", "text": text, "annotations": [] }],
-                                "status": "completed",
-                                "id": msg_id,
-                            }));
-                        }
-                        ContentBlock::ToolUse { id, name, input: args, .. } => {
-                            if !complete.contains(id.as_str()) {
-                                // Orphaned call -- downgrade to text so the model
-                                // still sees what happened without invalid protocol.
-                                if let Some(text) = block.tool_as_text() {
-                                    let msg_id = format!("msg_{}", text_block_counter);
-                                    text_block_counter += 1;
-                                    input.push(json!({
-                                        "type": "message",
-                                        "role": "assistant",
-                                        "content": [{ "type": "output_text", "text": text, "annotations": [] }],
-                                        "status": "completed",
-                                        "id": msg_id,
-                                    }));
-                                }
-                                continue;
-                            }
-                            input.push(json!({
-                                "type": "function_call",
-                                "call_id": id,
-                                "name": name,
-                                "arguments": serde_json::to_string(args).unwrap_or_default(),
-                            }));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            Role::System => {} // Filtered above, but satisfy the match.
-        }
-
-        // Tool results: these live in user messages in ri's model (role=User
-        // with ToolResult blocks), but need to become function_call_output items.
-        if msg.role == Role::User || msg.role == Role::Assistant {
-            // Media inside a tool result is hoisted to a SINGLE trailing user
-            // message after all function_call_output items of this ri-message
-            // (function_call_output.output is string-only, and a user message
-            // interleaved between two outputs would break pairing).
-            let mut hoisted: Vec<Value> = Vec::new();
-            for block in &msg.content {
-                if let ContentBlock::ToolResult { tool_use_id, content, .. } = block {
-                    if !complete.contains(tool_use_id.as_str()) {
-                        // Orphaned result -- downgrade to user text.
-                        if let Some(text) = block.tool_as_text() {
-                            input.push(json!({ "role": "user", "content": [{ "type": "input_text", "text": text }] }));
-                        }
-                        continue;
-                    }
-                    // as_text_or_placeholder so a Blob yields descriptive text,
-                    // not an empty output.
-                    let text: String = content.iter()
-                        .map(|b| b.as_text_or_placeholder())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-
-                    // Codex has no is_error field on function_call_output; errors
-                    // are already expressed in the text content itself.
-                    input.push(json!({
-                        "type": "function_call_output",
-                        "call_id": tool_use_id,
-                        "output": if text.is_empty() { "(empty)".to_string() } else { text },
-                    }));
-
-                    for b in content {
-                        if let ContentBlock::Blob { hash, .. } = b {
-                            if let Some(media::Resolved::Inline { media_type, b64 }) = resolved.get(hash) {
-                                hoisted.push(json!({
-                                    "type": "input_image",
-                                    "detail": "auto",
-                                    "image_url": format!("data:{};base64,{}", media_type, b64),
-                                }));
-                            }
-                        }
-                    }
-                }
-            }
-            if !hoisted.is_empty() {
-                input.push(json!({ "role": "user", "content": hoisted }));
-            }
-        }
-    }
-
-    input
 }
 
 // -- SSE interpretation --
@@ -1086,5 +1387,168 @@ impl SseInterpreter for CodexState {
 
     fn finish(&mut self) -> Vec<Result<StreamEvent, ApiError>> {
         self.finalize()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn user(text: &str) -> Message {
+        Message::new(Role::User, vec![ContentBlock::text(text)], None)
+    }
+
+    fn assistant(blocks: Vec<ContentBlock>) -> Message {
+        Message::new(Role::Assistant, blocks, None)
+    }
+
+    fn system(blocks: Vec<ContentBlock>) -> Message {
+        Message::new(Role::System, blocks, None)
+    }
+
+    fn schema(name: &str) -> ToolSchema {
+        ToolSchema {
+            name: name.into(),
+            description: format!("the {name} tool"),
+            parameters: json!({ "type": "object", "properties": {}, "required": [] }),
+        }
+    }
+
+    /// A thinking block as Claude signs one: a signature this API cannot read.
+    fn claude_thinking() -> ContentBlock {
+        ContentBlock::Thinking {
+            thinking: "hm".into(),
+            replay: Some(ThinkingReplay::Signature("c2ln".into())),
+            model: Some("claude-opus-5-5".into()),
+        }
+    }
+
+    /// A thinking block as this provider stores one: the whole reasoning item.
+    fn own_thinking() -> ContentBlock {
+        ContentBlock::Thinking {
+            thinking: "planning".into(),
+            replay: Some(ThinkingReplay::Encrypted(
+                json!({ "type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAA" }).to_string(),
+            )),
+            model: Some("gpt-5.6-sol".into()),
+        }
+    }
+
+    /// A session that starts with a prompt and one tool, runs a tool round
+    /// whose assistant turn carries both a grafted Claude block and the
+    /// model's own reasoning, then adds a tool and changes its instructions
+    /// mid-way. Narrowing the tools afterwards cannot go in place, so the
+    /// whole declaration timeline collapses to the head and is reported.
+    fn session() -> Vec<Message> {
+        vec![
+            system(vec![ContentBlock::text("Be terse."), ContentBlock::tools(vec![schema("read")])]),
+            user("go"),
+            assistant(vec![
+                claude_thinking(),
+                own_thinking(),
+                ContentBlock::Text { text: "reading".into(), sig: Some("msg_own".into()) },
+                ContentBlock::tool_use("t1", "read", json!({ "path": "a" })),
+            ]),
+            Message::new(Role::User, vec![ContentBlock::tool_result_text("t1", "ok", false, None)], None),
+            system(vec![ContentBlock::text("Answer in uppercase."), ContentBlock::tools(vec![schema("read"), schema("exec")])]),
+            user("again"),
+        ]
+    }
+
+    fn projected(model_id: &str, messages: Vec<Message>) -> Projection {
+        let model = catalog().into_iter().map(|(m, _)| m).find(|m| m.id == model_id).unwrap();
+        let caps = capabilities(model_id).unwrap();
+        let dir = std::env::temp_dir().join("ri-codex-projection-test");
+        let opts = RequestOptions {
+            model,
+            messages,
+            thinking: ThinkingLevel::Medium,
+            max_tokens: None,
+            native_tools: false,
+            blobs: Arc::new(ri::Blobs::new(dir).unwrap()),
+        };
+        project(&opts, caps, "conv-1", &media::ResolvedMap::new())
+    }
+
+    #[test]
+    fn session_that_changes_tools_and_instructions_midway_on_a_lite_body() {
+        let p = projected("gpt-5.6-sol", session());
+        let body = &p.body;
+        assert!(body.get("instructions").is_none(), "a Lite model reads its prompt from input");
+        assert!(body.get("tools").is_none(), "a Lite model reads its tools from input");
+        assert_eq!(body["parallel_tool_calls"], false);
+        assert_eq!(body["reasoning"]["context"], "all_turns");
+
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["type"], "additional_tools");
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["id"], "at_7e14ffa0-1b68-567a-9a96-709099ea0564");
+        assert_eq!(input[0]["tools"][0]["type"], "namespace");
+        assert_eq!(input[0]["tools"][0]["name"], "functions");
+        assert_eq!(input[0]["tools"][0]["tools"][0]["name"], "read");
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["role"], "developer");
+        assert_eq!(input[1]["content"][0]["text"], "Be terse.");
+        assert_eq!(input[2]["role"], "user");
+        assert_eq!(input[2]["content"][0]["text"], "go");
+        assert_eq!(input[3]["role"], "assistant");
+        assert_eq!(input[3]["content"][0]["text"], "[thinking: hm]", "a Claude signature never goes to this API");
+        assert_eq!(input[4]["type"], "reasoning", "the model's own item replays verbatim");
+        assert_eq!(input[4]["encrypted_content"], "gAAA");
+        assert_eq!(input[5]["id"], "msg_own", "the API's own item id replays with the text");
+        assert_eq!(input[6]["type"], "function_call");
+        assert_eq!(input[6]["call_id"], "t1");
+        assert_eq!(input[7]["type"], "function_call_output");
+        assert_eq!(input[7]["output"], "ok", "a text-only result stays a bare string");
+        assert_eq!(input[8]["role"], "developer");
+        assert_eq!(input[8]["content"][0]["text"], "Answer in uppercase.");
+        assert_eq!(input[9]["type"], "additional_tools", "the added tool rides in place");
+        assert_eq!(input[9]["tools"][0]["tools"][0]["name"], "exec");
+        assert_eq!(input[9]["tools"][0]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(input[10]["content"][0]["text"], "again");
+        assert_eq!(input.len(), 11);
+
+        let kinds: Vec<&DeviationKind> = p.deviations.iter().map(|d| &d.kind).collect();
+        assert_eq!(kinds, vec![&DeviationKind::ThinkingDemotedToText], "{:?}", p.deviations);
+
+        // The same context projected again writes the same head ids, so a
+        // retry hits the same prompt cache.
+        assert_eq!(projected("gpt-5.6-sol", session()).body["input"][0]["id"], input[0]["id"]);
+
+        let mut narrowed = session();
+        narrowed.push(system(vec![ContentBlock::tools(vec![schema("read")])]));
+        let p = projected("gpt-5.6-sol", narrowed);
+        let input = p.body["input"].as_array().unwrap();
+        assert_eq!(input[0]["tools"][0]["tools"].as_array().unwrap().len(), 1, "the head carries the set in force");
+        assert!(!input.iter().skip(1).any(|i| i["type"] == "additional_tools"), "no declaration rides in place");
+        let hoisted = p.deviations.iter().filter(|d| d.kind == DeviationKind::ToolsHoisted).count();
+        assert_eq!(hoisted, 2, "both later declarations are reported: {:?}", p.deviations);
+    }
+
+    #[test]
+    fn session_that_changes_tools_and_instructions_midway_on_a_standard_body() {
+        let p = projected("gpt-5.5", session());
+        let body = &p.body;
+        assert_eq!(body["instructions"], "Be terse.");
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2, "the set in force goes at the head");
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][1]["name"], "exec");
+        assert_eq!(body["parallel_tool_calls"], true);
+        assert!(body["reasoning"].get("context").is_none(), "only a Lite model carries every turn's reasoning");
+        assert_eq!(body["reasoning"]["effort"], "medium");
+
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["content"][0]["text"], "go", "no head items live in input here");
+        assert_eq!(input[1]["content"][0]["text"], "[thinking: hm]");
+        assert_eq!(input[2]["type"], "reasoning");
+        assert_eq!(input[5]["type"], "function_call_output");
+        assert_eq!(input[6]["role"], "developer", "a later system message still goes in place");
+        assert_eq!(input[6]["content"][0]["text"], "Answer in uppercase.");
+        assert!(!input.iter().any(|i| i["type"] == "additional_tools"));
+
+        let kinds: Vec<&DeviationKind> = p.deviations.iter().map(|d| &d.kind).collect();
+        assert!(kinds.contains(&&DeviationKind::ThinkingDemotedToText));
+        assert_eq!(kinds.iter().filter(|k| ***k == DeviationKind::ToolsHoisted).count(), 1);
     }
 }

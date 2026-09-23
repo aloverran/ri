@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::ContentBlock;
 
 /// Tool schema sent to the LLM API so it knows what tools are available.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSchema {
     pub name: String,
     pub description: String,

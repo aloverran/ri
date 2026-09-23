@@ -9,16 +9,19 @@
 
 use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use ri::{
-    ApiError, AuthMethod, BlobHash, ContentBlock, EventStream, LlmProvider, Message, Model, ModelCost,
-    RequestOptions, Role, StreamEvent, ThinkingLevel, Usage,
+    ApiError, AuthMethod, BlobHash, ContentBlock, Deviation, DeviationKind, DropReason, EventStream,
+    LlmProvider, Message, Model, ModelCost, RequestOptions, Role, Side, StreamEvent, ThinkingLevel,
+    Usage,
 };
 use crate::sse::{self, SseEvent, SseInterpreter};
 use crate::gemini_auth;
 use crate::media;
+use crate::projection;
 
 // -- Variant --
 
@@ -298,9 +301,13 @@ impl LlmProvider for GeminiProvider {
             None
         };
         let resolved = self.resolve_blobs(&opts, api_key.as_deref()).await;
-        let request = build_request(self.variant, &token, &project_id, &opts, &resolved);
+        let mut deviations: Vec<Deviation> = Vec::new();
+        let request = build_request(self.variant, &token, &project_id, &opts, &resolved, &mut deviations);
         let bytes = sse::send(request, classify_error).await?;
-        Ok(Box::pin(sse::drive_sse_stream(bytes, GeminiState::new())))
+        let made_before_sending = futures::stream::iter(
+            deviations.into_iter().map(|d| Ok(StreamEvent::Deviation(d))),
+        );
+        Ok(Box::pin(made_before_sending.chain(sse::drive_sse_stream(bytes, GeminiState::new()))))
     }
 }
 
@@ -535,24 +542,6 @@ async fn poll_file_active(client: &reqwest::Client, api_key: &str, name: &str) -
     Err(eyre::eyre!("Files API processing timed out for {}", name))
 }
 
-/// Emit the provider JSON part for a resolved blob (inline / fileData / text).
-fn resolved_part(resolved: &media::ResolvedMap, block: &ContentBlock) -> Value {
-    if let ContentBlock::Blob { hash, .. } = block {
-        match resolved.get(hash) {
-            Some(media::Resolved::Inline { media_type, b64 }) => {
-                json!({ "inlineData": { "mimeType": media_type, "data": b64 } })
-            }
-            Some(media::Resolved::FileUri { media_type, uri }) => {
-                json!({ "fileData": { "mimeType": media_type, "fileUri": uri } })
-            }
-            Some(media::Resolved::Placeholder(t)) => json!({ "text": t }),
-            None => json!({ "text": block.as_text_or_placeholder() }),
-        }
-    } else {
-        json!({ "text": block.as_text_or_placeholder() })
-    }
-}
-
 // -- Request building --
 
 fn build_request(
@@ -561,12 +550,13 @@ fn build_request(
     project_id: &str,
     opts: &RequestOptions,
     resolved: &media::ResolvedMap,
+    deviations: &mut Vec<Deviation>,
 ) -> reqwest::RequestBuilder {
     if variant == GeminiVariant::ApiKey {
-        return build_api_key_request(token, opts, resolved);
+        return build_api_key_request(token, opts, resolved, deviations);
     }
 
-    let body = build_cloud_body(variant, project_id, opts, resolved);
+    let body = build_cloud_body(variant, project_id, opts, resolved, deviations);
     let endpoint = match variant {
         GeminiVariant::Antigravity => gemini_auth::ANTIGRAVITY_DAILY_ENDPOINT,
         GeminiVariant::Cli => gemini_auth::GEMINI_CLI_ENDPOINT,
@@ -598,13 +588,18 @@ fn build_request(
 }
 
 /// Build request for the public Gemini API (API key auth, no Cloud Code Assist wrapper).
-fn build_api_key_request(api_key: &str, opts: &RequestOptions, resolved: &media::ResolvedMap) -> reqwest::RequestBuilder {
+fn build_api_key_request(
+    api_key: &str,
+    opts: &RequestOptions,
+    resolved: &media::ResolvedMap,
+    deviations: &mut Vec<Deviation>,
+) -> reqwest::RequestBuilder {
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
         opts.model.id, api_key,
     );
 
-    let body = build_api_key_body(opts, resolved);
+    let body = build_api_key_body(opts, resolved, deviations);
 
     tracing::trace!("Gemini API key request to model [{}]", opts.model.id);
 
@@ -617,8 +612,12 @@ fn build_api_key_request(api_key: &str, opts: &RequestOptions, resolved: &media:
 
 /// Body for the public Gemini API -- a direct GenerateContentRequest
 /// (no project/model/request envelope like Cloud Code Assist).
-fn build_api_key_body(opts: &RequestOptions, resolved: &media::ResolvedMap) -> Value {
-    let contents = build_contents(&opts.messages, &opts.model.id, resolved);
+fn build_api_key_body(
+    opts: &RequestOptions,
+    resolved: &media::ResolvedMap,
+    deviations: &mut Vec<Deviation>,
+) -> Value {
+    let contents = build_contents(&opts.messages, &opts.model.id, resolved, deviations);
 
     let max_tokens = opts.max_tokens
         .unwrap_or_else(|| (opts.model.max_tokens / 3).max(4096));
@@ -639,13 +638,14 @@ fn build_api_key_body(opts: &RequestOptions, resolved: &media::ResolvedMap) -> V
         "generationConfig": generation_config,
     });
 
-    let system = opts.system_text();
+    let system = projection::joined_text(projection::split_leading_system(&opts.messages).0);
     if !system.is_empty() {
         body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
     }
 
-    if !opts.tools.is_empty() {
-        let declarations: Vec<Value> = opts.tools.iter().map(|t| {
+    let declared = ri::declared_tools(&opts.messages);
+    if !declared.is_empty() {
+        let declarations: Vec<Value> = declared.iter().map(|t| {
             json!({
                 "name": t.name,
                 "description": t.description,
@@ -660,8 +660,14 @@ fn build_api_key_body(opts: &RequestOptions, resolved: &media::ResolvedMap) -> V
     body
 }
 
-fn build_cloud_body(variant: GeminiVariant, project_id: &str, opts: &RequestOptions, resolved: &media::ResolvedMap) -> Value {
-    let contents = build_contents(&opts.messages, &opts.model.id, resolved);
+fn build_cloud_body(
+    variant: GeminiVariant,
+    project_id: &str,
+    opts: &RequestOptions,
+    resolved: &media::ResolvedMap,
+    deviations: &mut Vec<Deviation>,
+) -> Value {
+    let contents = build_contents(&opts.messages, &opts.model.id, resolved, deviations);
 
     let max_tokens = opts.max_tokens
         .unwrap_or_else(|| (opts.model.max_tokens / 3).max(4096));
@@ -688,17 +694,19 @@ fn build_cloud_body(variant: GeminiVariant, project_id: &str, opts: &RequestOpti
 
     let mut request = json!({ "contents": contents });
 
+    let leading = projection::joined_text(projection::split_leading_system(&opts.messages).0);
     let system_text = if variant == GeminiVariant::Antigravity {
-        format!("{}\n\n{}\n{}", ANTIGRAVITY_SYSTEM_INSTRUCTION, BRIDGE_PROMPT, opts.system_text())
+        format!("{}\n\n{}\n{}", ANTIGRAVITY_SYSTEM_INSTRUCTION, BRIDGE_PROMPT, leading)
     } else {
-        opts.system_text()
+        leading
     };
     request["systemInstruction"] = json!({ "parts": [{ "text": system_text }] });
 
     request["generationConfig"] = generation_config;
 
-    if !opts.tools.is_empty() {
-        let declarations: Vec<Value> = opts.tools.iter().map(|t| {
+    let declared = ri::declared_tools(&opts.messages);
+    if !declared.is_empty() {
+        let declarations: Vec<Value> = declared.iter().map(|t| {
             json!({
                 "name": t.name,
                 "description": t.description,
@@ -731,8 +739,22 @@ fn build_cloud_body(variant: GeminiVariant, project_id: &str, opts: &RequestOpti
 
 // -- Message conversion --
 
-fn build_contents(messages: &[Message], model_id: &str, resolved: &media::ResolvedMap) -> Vec<Value> {
+/// Project a context onto Gemini's `contents`, collecting the deviations the
+/// projection makes.
+///
+/// Gemini has no system role inside `contents` and reads a tool list only at
+/// the head of a request: the leading system run is the caller's
+/// `systemInstruction`, every later system message goes in place as user text
+/// in a system envelope, and a `Tools` block renders nothing because the caller
+/// sends the set in force at the end of the context.
+fn build_contents(
+    messages: &[Message],
+    model_id: &str,
+    resolved: &media::ResolvedMap,
+    deviations: &mut Vec<Deviation>,
+) -> Vec<Value> {
     let gemini3 = is_gemini3(model_id);
+    let leading_system = projection::split_leading_system(messages).0.len();
 
     // The set of tool calls we replay as native Gemini protocol (functionCall +
     // functionResponse). A pair qualifies only when both halves are present and,
@@ -763,18 +785,40 @@ fn build_contents(messages: &[Message], model_id: &str, resolved: &media::Resolv
         }
     }
 
+    // The request head carries the set in force at the end of the context, so
+    // every declaration after the first names a set the model never read at the
+    // point the context declared it.
+    let later_declarations = messages.iter()
+        .flat_map(|m| m.content.iter().enumerate().map(move |(b, c)| (m, b, c)))
+        .filter(|(_, _, c)| matches!(c, ContentBlock::Tools { .. }))
+        .skip(1);
+    for (msg, b, _) in later_declarations {
+        deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolsHoisted });
+    }
+
     let mut contents: Vec<Value> = Vec::new();
 
-    for msg in messages {
-        if msg.role == Role::System { continue; }
+    for (index, msg) in messages.iter().enumerate() {
+        // The leading run is `systemInstruction`, built by the caller.
+        if index < leading_system { continue; }
 
-        let filtered_content: Vec<&ContentBlock> = msg.content.iter()
-            .filter(|c| !matches!(c, ContentBlock::Error { .. }))
+        if msg.role == Role::System {
+            deviations.push(Deviation { message: msg.id.clone(), block: None, by: Side::Client, kind: DeviationKind::SystemDemotedToUser });
+            let text = projection::joined_text(std::slice::from_ref(msg));
+            if !text.is_empty() {
+                push_parts(&mut contents, "user", vec![json!({ "text": projection::wrap_in_system_message(&text) })]);
+            }
+            continue;
+        }
+
+        let filtered: Vec<(usize, &ContentBlock)> = msg.content.iter()
+            .enumerate()
+            .filter(|(_, c)| !matches!(c, ContentBlock::Error { .. }))
             .collect();
 
-        if filtered_content.is_empty() { continue; }
+        if filtered.is_empty() { continue; }
 
-        let has_tool_results = filtered_content.iter().any(|c| matches!(c, ContentBlock::ToolResult { .. }));
+        let has_tool_results = filtered.iter().any(|(_, c)| matches!(c, ContentBlock::ToolResult { .. }));
 
         if has_tool_results {
             // A tool-result message becomes one user Content. Each result is a
@@ -785,7 +829,7 @@ fn build_contents(messages: &[Message], model_id: &str, resolved: &media::Resolv
             // way, so bytes are never lost on downgrade.
             let mut parts: Vec<Value> = Vec::new();
             let mut hoisted: Vec<Value> = Vec::new();
-            for c in &filtered_content {
+            for &(b, c) in &filtered {
                 if let ContentBlock::ToolResult { tool_use_id, content, is_error, .. } = c {
                     if native.contains(tool_use_id.as_str()) {
                         let tool_name = tool_names.get(tool_use_id.as_str())
@@ -808,12 +852,15 @@ fn build_contents(messages: &[Message], model_id: &str, resolved: &media::Resolv
                         parts.push(json!({
                             "functionResponse": { "name": tool_name, "response": response }
                         }));
-                    } else if let Some(t) = c.tool_as_text() {
-                        parts.push(json!({ "text": t }));
+                    } else {
+                        deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolResultDemotedToText });
+                        if let Some(t) = c.tool_as_text() {
+                            parts.push(json!({ "text": t }));
+                        }
                     }
                     // Hoist any injectable inner blob to a sibling media part.
-                    for b in content {
-                        if let ContentBlock::Blob { hash, .. } = b {
+                    for inner in content {
+                        if let ContentBlock::Blob { hash, .. } = inner {
                             match resolved.get(hash) {
                                 Some(media::Resolved::Inline { media_type, b64 }) => {
                                     hoisted.push(json!({ "inlineData": { "mimeType": media_type, "data": b64 } }));
@@ -821,7 +868,9 @@ fn build_contents(messages: &[Message], model_id: &str, resolved: &media::Resolv
                                 Some(media::Resolved::FileUri { media_type, uri }) => {
                                     hoisted.push(json!({ "fileData": { "mimeType": media_type, "fileUri": uri } }));
                                 }
-                                _ => {}
+                                // The placeholder text already rides in the
+                                // response text built above.
+                                _ => deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder }),
                             }
                         }
                     }
@@ -834,9 +883,9 @@ fn build_contents(messages: &[Message], model_id: &str, resolved: &media::Resolv
         }
 
         let gemini_role = match msg.role {
-            Role::User => "user",
             Role::Assistant => "model",
-            Role::System => continue,
+            // A system message never reaches here; the branch above demotes it.
+            Role::User | Role::System => "user",
         };
 
         // Blocks that keep this message's role accumulate in `parts`; foreign tool
@@ -848,23 +897,36 @@ fn build_contents(messages: &[Message], model_id: &str, resolved: &media::Resolv
         // the text shape and emits phantom, non-executing "tool calls".)
         let mut parts: Vec<Value> = Vec::new();
         let mut downgraded: Vec<Value> = Vec::new();
-        for block in filtered_content {
+        for (b, block) in filtered {
             match block {
                 ContentBlock::Text { text, .. } => {
                     if text.trim().is_empty() { continue; }
                     parts.push(json!({ "text": text }));
                 }
-                ContentBlock::Thinking { thinking, replay } => {
-                    if thinking.trim().is_empty() { continue; }
-                    if let Some(ri::ThinkingReplay::Signature(s)) = replay {
-                        if is_valid_signature(s) {
-                            let mut part = json!({ "text": thinking, "thought": true });
-                            part["thoughtSignature"] = json!(s);
-                            parts.push(part);
-                            continue;
-                        }
+                ContentBlock::Thinking { thinking, replay, model } => {
+                    // A `thoughtSignature` is bound to the model that wrote it,
+                    // so only this model's own token goes back. A Claude or
+                    // OpenAI replay is never a Gemini token, and thinking inside
+                    // a user turn is prose rather than a turn to resume.
+                    let token = match replay {
+                        Some(ri::ThinkingReplay::Signature(s))
+                            if msg.role == Role::Assistant
+                                && model.as_deref() == Some(model_id)
+                                && is_valid_signature(s) => Some(s),
+                        _ => None,
+                    };
+                    match token {
+                        Some(s) => parts.push(json!({
+                            "text": thinking, "thought": true, "thoughtSignature": s,
+                        })),
+                        None => match projection::thinking_as_text(thinking) {
+                            Some(t) => {
+                                deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText });
+                                parts.push(json!({ "text": t }));
+                            }
+                            None => deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent } }),
+                        },
                     }
-                    parts.push(json!({ "text": thinking }));
                 }
                 ContentBlock::ToolUse { id, name, input, sig, .. } => {
                     if native.contains(id.as_str()) {
@@ -873,15 +935,34 @@ fn build_contents(messages: &[Message], model_id: &str, resolved: &media::Resolv
                             part["thoughtSignature"] = json!(s);
                         }
                         parts.push(part);
-                    } else if let Some(t) = block.tool_as_text() {
-                        downgraded.push(json!({ "text": t }));
+                    } else {
+                        deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolCallDemotedToText });
+                        if let Some(t) = block.tool_as_text() {
+                            downgraded.push(json!({ "text": t }));
+                        }
                     }
                 }
                 ContentBlock::ToolResult { .. } => {}
-                ContentBlock::Blob { .. } => {
-                    parts.push(resolved_part(resolved, block));
+                ContentBlock::Blob { hash, .. } => {
+                    parts.push(match resolved.get(hash) {
+                        Some(media::Resolved::Inline { media_type, b64 }) => {
+                            json!({ "inlineData": { "mimeType": media_type, "data": b64 } })
+                        }
+                        Some(media::Resolved::FileUri { media_type, uri }) => {
+                            json!({ "fileData": { "mimeType": media_type, "fileUri": uri } })
+                        }
+                        Some(media::Resolved::Placeholder(t)) => {
+                            deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
+                            json!({ "text": t })
+                        }
+                        None => {
+                            deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
+                            json!({ "text": block.as_text_or_placeholder() })
+                        }
+                    });
                 }
                 ContentBlock::Error { .. } => {}
+                ContentBlock::Tools { .. } => {}
                 ContentBlock::Unknown(_) => {}
             }
         }
@@ -1143,3 +1224,106 @@ const ANTIGRAVITY_SYSTEM_INSTRUCTION: &str = include_str!("prompts/antigravity_s
 /// between Gemini versions. If Antigravity starts ignoring this, the symptom will be
 /// the model using absolute paths and calling itself "Antigravity."
 const BRIDGE_PROMPT: &str = include_str!("prompts/antigravity_bridge.md");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use ri::{ThinkingReplay, ToolSchema};
+
+    const TARGET: &str = "gemini-3-flash-preview";
+
+    fn schema(name: &str) -> ToolSchema {
+        ToolSchema {
+            name: name.into(),
+            description: format!("the {name} tool"),
+            parameters: json!({ "type": "object", "properties": {}, "required": [] }),
+        }
+    }
+
+    fn thought(text: &str, model: &str) -> ContentBlock {
+        ContentBlock::Thinking {
+            thinking: text.into(),
+            replay: Some(ThinkingReplay::Signature("c2ln".into())),
+            model: Some(model.into()),
+        }
+    }
+
+    fn options(messages: Vec<Message>) -> RequestOptions {
+        let model = GeminiProvider::new(GeminiVariant::ApiKey)
+            .models()
+            .into_iter()
+            .find(|m| m.id == TARGET)
+            .unwrap();
+        let dir = std::env::temp_dir().join("ri-gemini-projection-test");
+        RequestOptions {
+            model,
+            messages,
+            thinking: ThinkingLevel::Low,
+            max_tokens: Some(200),
+            native_tools: false,
+            blobs: Arc::new(ri::Blobs::new(dir).unwrap()),
+        }
+    }
+
+    /// A session that started on Claude, moved to Gemini, and then narrowed
+    /// its tools and changed its instructions mid-way. Gemini reads the
+    /// instruction change as user text, the tool list only at the head, and
+    /// only its own thinking token.
+    #[test]
+    fn claude_session_continued_on_gemini_and_narrowed_midway() {
+        let messages = vec![
+            Message::new(Role::System, vec![
+                ContentBlock::text("Be terse."),
+                ContentBlock::tools(vec![schema("read"), schema("exec")]),
+            ], None),
+            Message::new(Role::User, vec![ContentBlock::text("go")], None),
+            Message::new(Role::Assistant, vec![
+                thought("claude reasoned", "claude-opus-5-5"),
+                ContentBlock::text("a"),
+            ], None),
+            Message::new(Role::System, vec![
+                ContentBlock::text("Answer in uppercase."),
+                ContentBlock::tools(vec![schema("read")]),
+            ], None),
+            Message::new(Role::User, vec![ContentBlock::text("more")], None),
+            Message::new(Role::Assistant, vec![
+                thought("gemini reasoned", TARGET),
+                ContentBlock::text("b"),
+            ], None),
+        ];
+        let narrowed = messages[3].id.clone();
+        let grafted = messages[2].id.clone();
+
+        let opts = options(messages);
+        let mut deviations: Vec<Deviation> = Vec::new();
+        let body = build_api_key_body(&opts, &media::ResolvedMap::new(), &mut deviations);
+
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "Be terse.");
+        let declarations = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+        assert_eq!(declarations.len(), 1, "the head carries the set in force at the end");
+        assert_eq!(declarations[0]["name"], "read");
+
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 4);
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(contents[0]["parts"][0]["text"], "go");
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["text"], "[thinking: claude reasoned]");
+        assert!(contents[1]["parts"][0].get("thoughtSignature").is_none(), "a Claude signature is not a Gemini token");
+        assert_eq!(contents[1]["parts"][1]["text"], "a");
+        assert_eq!(contents[2]["role"], "user", "the later system message rides in place as user text");
+        assert_eq!(contents[2]["parts"][0]["text"], "<system-message>\nAnswer in uppercase.\n</system-message>");
+        assert_eq!(contents[2]["parts"][1]["text"], "more", "the user turn merges into that Content");
+        assert_eq!(contents[3]["role"], "model");
+        assert_eq!(contents[3]["parts"][0]["text"], "gemini reasoned");
+        assert_eq!(contents[3]["parts"][0]["thought"], true);
+        assert_eq!(contents[3]["parts"][0]["thoughtSignature"], "c2ln");
+
+        assert_eq!(deviations, vec![
+            Deviation { message: narrowed.clone(), block: Some(1), by: Side::Client, kind: DeviationKind::ToolsHoisted },
+            Deviation { message: grafted, block: Some(0), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText },
+            Deviation { message: narrowed, block: None, by: Side::Client, kind: DeviationKind::SystemDemotedToUser },
+        ]);
+    }
+}

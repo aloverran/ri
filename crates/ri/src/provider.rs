@@ -11,9 +11,8 @@ use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::model::Message;
+use crate::model::{Message, MessageId};
 use crate::stream::StreamEvent;
-use crate::tool::ToolSchema;
 
 /// An LLM model with its capabilities and pricing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,11 +72,15 @@ impl FromStr for ThinkingLevel {
 }
 
 /// Provider-agnostic options for a single LLM request.
+///
+/// The system prompt is the leading run of `Role::System` messages in
+/// `messages`, and the tool set is whatever the messages declare through
+/// `ContentBlock::Tools`. Both therefore live in the context a provider
+/// replays, so a request is a pure function of its messages plus the four
+/// knobs below.
 pub struct RequestOptions {
     pub model: Model,
-    pub system_prompt: String,
     pub messages: Vec<Message>,
-    pub tools: Vec<ToolSchema>,
     pub thinking: ThinkingLevel,
     pub max_tokens: Option<usize>,
     /// Whether to enable all of a model's built-in capabilities (e.g. Gemini's google_search + code_execution).
@@ -88,32 +91,74 @@ pub struct RequestOptions {
     pub blobs: std::sync::Arc<crate::blob::Blobs>,
 }
 
-impl RequestOptions {
-    /// The complete system prompt for this request: `system_prompt` followed
-    /// by the text of every `Role::System` message in `messages`, in list
-    /// order, joined with blank lines. System-role messages are data like any
-    /// other -- a context may carry several (a base prompt plus swappable
-    /// sections) -- and every provider hoists them into its native system
-    /// field through this one accessor, so callers never pre-extract.
-    pub fn system_text(&self) -> String {
-        let mut parts: Vec<&str> = Vec::new();
-        if !self.system_prompt.trim().is_empty() {
-            parts.push(&self.system_prompt);
-        }
-        for msg in &self.messages {
-            if msg.role != crate::model::Role::System {
-                continue;
-            }
-            for block in &msg.content {
-                if let crate::model::ContentBlock::Text { text, .. } = block {
-                    if !text.trim().is_empty() {
-                        parts.push(text);
-                    }
-                }
-            }
-        }
-        parts.join("\n\n")
-    }
+/// One place where the model did not read the context as written.
+///
+/// A provider projects a context onto its wire format, and the projection
+/// is not always the identity: a thinking block from another provider has no
+/// replayable token, a system message may sit where the model takes no
+/// system role, an orphaned tool call cannot be sent as protocol. The API can
+/// change the input too, and Anthropic reports those changes back. Each such
+/// change is one `Deviation`, yielded on the event stream and kept beside
+/// the assistant message it produced, so a session can be read back with
+/// the knowledge of what its model did and did not see.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Deviation {
+    /// The context message the deviation applies to.
+    pub message: MessageId,
+    /// The index of the block within that message, when one block is meant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<usize>,
+    pub by: Side,
+    pub kind: DeviationKind,
+}
+
+/// Which side of the wire changed the input: the provider before sending,
+/// or the API after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Client,
+    Server,
+}
+
+/// What became of the block a deviation applies to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DeviationKind {
+    /// The thinking text was sent as a text block; its replay token was not.
+    ThinkingDemotedToText,
+    /// The thinking block did not reach the model.
+    ThinkingDropped { reason: DropReason },
+    /// The block failed the API's prefix check, but the API let the model
+    /// read it (an account where the check is not enforced).
+    ThinkingReadDespitePrefixChange,
+    /// A system message was sent as a user message with a system envelope.
+    SystemDemotedToUser,
+    /// A tool call without a result was sent as text.
+    ToolCallDemotedToText,
+    /// A tool result without a call was sent as text.
+    ToolResultDemotedToText,
+    /// A `Tools` declaration could not be sent at its position, so the set in
+    /// force at the end of the context was sent at the head of the request.
+    ToolsHoisted,
+    /// A blob the model cannot take was sent as its placeholder text.
+    BlobReplacedWithPlaceholder,
+    /// The API served the request with a different model than requested.
+    ModelSubstituted { served: String },
+}
+
+/// Why a thinking block did not reach the model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DropReason {
+    /// Something before the block changed since it was produced.
+    PrefixChanged,
+    /// The target model does not read blocks from the block's producer.
+    ProducerNotRead,
+    /// The block has no text and no token this provider can replay.
+    TokenAbsent,
+    /// A reason this version does not know; the API's own word is kept.
+    Unrecognized(String),
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;

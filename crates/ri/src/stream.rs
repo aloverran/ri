@@ -6,6 +6,7 @@
 //! conversion.
 
 use crate::model::{ThinkingReplay, Usage};
+use crate::provider::Deviation;
 
 /// Normalized event emitted by LLM providers during response streaming.
 #[derive(Debug, Clone)]
@@ -19,6 +20,10 @@ pub enum StreamEvent {
     ToolCallStart { id: String, name: String },
     ToolCallDelta { id: String, json_fragment: String },
     ToolCallEnd { id: String, sig: Option<String> },
+    /// One place where the model did not read the context as written. A
+    /// provider yields the changes it made itself before the first response
+    /// event, and the changes the API reported as they arrive.
+    Deviation(Deviation),
     Usage(Usage),
     Done,
     Error(String),

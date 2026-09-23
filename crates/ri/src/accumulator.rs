@@ -1,12 +1,13 @@
 //! Accumulates StreamEvents into ContentBlocks.
 //!
 //! Pure state machine with no I/O. Feed it stream events as they arrive;
-//! call finish() when the stream ends to get the completed content blocks
-//! and usage.
+//! call finish() when the stream ends to get the completed content blocks,
+//! the usage, and every deviation the provider reported.
 
 use std::collections::HashMap;
 
 use crate::model::{ContentBlock, Usage};
+use crate::provider::Deviation;
 use crate::stream::StreamEvent;
 
 /// In-progress tool call being assembled from streaming deltas.
@@ -20,21 +21,36 @@ struct PendingToolCall {
 /// Used internally by `ri_ai::Turn`, but also available directly for
 /// custom streaming scenarios that bypass `Turn`.
 pub struct StreamAccumulator {
+    /// The id of the model answering. Stamped on every thinking block, so the
+    /// block records its producer and a later request can tell whether the
+    /// replay token is meaningful to the model it goes to.
+    model: String,
     text_buf: String,
     thinking_buf: String,
     tool_calls: HashMap<String, PendingToolCall>,
     content: Vec<ContentBlock>,
     usage: Option<Usage>,
+    deviations: Vec<Deviation>,
+}
+
+/// A finished turn: the assistant content, the token usage the provider
+/// reported, and every place the model did not read the context as written.
+pub struct Reply {
+    pub content: Vec<ContentBlock>,
+    pub usage: Option<Usage>,
+    pub deviations: Vec<Deviation>,
 }
 
 impl StreamAccumulator {
-    pub fn new() -> Self {
+    pub fn new(model: impl Into<String>) -> Self {
         Self {
+            model: model.into(),
             text_buf: String::new(),
             thinking_buf: String::new(),
             tool_calls: HashMap::new(),
             content: Vec::new(),
             usage: None,
+            deviations: Vec::new(),
         }
     }
 
@@ -57,12 +73,14 @@ impl StreamAccumulator {
                 // A thinking block holds two payloads: the readable text and
                 // the replay token. Either alone is enough to keep the block.
                 // An OpenAI reasoning item often arrives with encrypted
-                // content and no summary. Dropping it loses that reasoning on
-                // every later turn.
+                // content and no summary, and a Claude block with display
+                // omitted arrives with a signature and no text. Dropping
+                // either loses that reasoning on every later turn.
                 if !self.thinking_buf.is_empty() || replay.is_some() {
                     self.content.push(ContentBlock::Thinking {
                         thinking: std::mem::take(&mut self.thinking_buf),
                         replay: replay.clone(),
+                        model: Some(self.model.clone()),
                     });
                 }
             }
@@ -92,6 +110,7 @@ impl StreamAccumulator {
                     });
                 }
             }
+            StreamEvent::Deviation(d) => { self.deviations.push(d.clone()); }
             StreamEvent::Usage(u) => { self.usage = Some(u.clone()); }
             StreamEvent::Error(e) => {
                 self.content.push(ContentBlock::error(e));
@@ -100,14 +119,18 @@ impl StreamAccumulator {
         }
     }
 
-    /// Consume the accumulator, flushing any incomplete buffers,
-    /// and return the completed content blocks and usage.
-    pub fn finish(mut self) -> (Vec<ContentBlock>, Option<Usage>) {
+    /// Consume the accumulator, flushing any incomplete buffers, and return
+    /// the finished reply.
+    pub fn finish(mut self) -> Reply {
         if !self.text_buf.is_empty() {
             self.content.push(ContentBlock::text(self.text_buf));
         }
         if !self.thinking_buf.is_empty() {
-            self.content.push(ContentBlock::thinking(self.thinking_buf));
+            self.content.push(ContentBlock::Thinking {
+                thinking: self.thinking_buf,
+                replay: None,
+                model: Some(self.model.clone()),
+            });
         }
         for (id, tc) in self.tool_calls {
             let input = serde_json::from_str(&tc.json_buf)
@@ -117,12 +140,6 @@ impl StreamAccumulator {
                 }));
             self.content.push(ContentBlock::tool_use(id, tc.name, input));
         }
-        (self.content, self.usage)
-    }
-}
-
-impl Default for StreamAccumulator {
-    fn default() -> Self {
-        Self::new()
+        Reply { content: self.content, usage: self.usage, deviations: self.deviations }
     }
 }

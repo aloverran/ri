@@ -128,7 +128,7 @@ names. Each carries a `maximum_reasoning_effort` (`max`, or `xhigh` for `gpt-5.5
 ```
 Authorization: Bearer <access_token>
 chatgpt-account-id: <account_id_from_jwt>
-OpenAI-Beta: responses=experimental
+(no OpenAI-Beta header on the HTTP path)
 Content-Type: application/json
 Accept: text/event-stream
 ```
@@ -136,10 +136,11 @@ Accept: text/event-stream
 ### Important Optional Header
 
 ```
-session_id: <stable_conversation_id>
+session-id: <prompt_cache_key>
+thread-id: <prompt_cache_key>
 ```
 
-`session_id` is critical for consistent prompt caching behavior (details below).
+`session-id` (with `thread-id`, both the `prompt_cache_key`) is critical for consistent prompt caching behavior (details below).
 
 ### Typical Request Body
 
@@ -338,7 +339,7 @@ likely via header(s) used by official Codex clients.
 
 Open-source Codex code paths show both of these are sent per conversation:
 - body `prompt_cache_key = conversation_id`
-- header `session_id = conversation_id`
+- headers `session-id` and `thread-id` = `prompt_cache_key`
 
 That indicated ri was missing at least one required signal.
 
