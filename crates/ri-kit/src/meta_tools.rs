@@ -77,13 +77,12 @@ pub enum ExecTarget {
 }
 
 /// A validated execution request assembled by `runAgent`: where to begin
-/// (`target`), the caller's model and parameter choices, and the run's
+/// (`target`), the caller's model and thinking choices, and the run's
 /// capability grant. `thinking: None` means "harness default".
 pub struct ExecRequest {
     pub target: ExecTarget,
     pub model_id: String,
     pub thinking: Option<ThinkingLevel>,
-    pub max_tokens: Option<usize>,
     /// Display label for a forked session. Ignored when continuing (the ref
     /// already has a name).
     pub label: Option<String>,
@@ -1388,13 +1387,10 @@ impl Tool for RunAgentTool {
                     "type": "string",
                     "description": format!("The model to run. Available: {}", models)
                 },
-                "model_params": {
-                    "type": "object",
-                    "description": "Parameters to pass to the model.",
-                    "properties": {
-                        "thinking": { "type": "string", "description": "Thinking level: off, low, medium, high, xhigh" },
-                        "max_tokens": { "type": "integer", "description": "Maximum output tokens." }
-                    }
+                "thinking": {
+                    "type": "string",
+                    "enum": ["off", "low", "medium", "high", "xhigh"],
+                    "description": "Thinking level. Omit for the harness default."
                 },
                 "tools": {
                     "type": "array",
@@ -1456,7 +1452,7 @@ impl Tool for RunAgentTool {
     }
 }
 
-/// Parse and validate `runAgent`'s input (context_id, model_id, model_params,
+/// Parse and validate `runAgent`'s input (context_id, model_id, thinking,
 /// tools, label), resolve the target, and resolve the run's grant against the
 /// caller's. The `context_id` slot names either a context (fork a new session
 /// there) or a ref (continue that session); an id that is neither, or a grant
@@ -1494,18 +1490,11 @@ fn resolve_exec_request(
         return Err(format!("'{}' is neither a known context nor a ref", id));
     };
 
-    let params = input.get("model_params");
-    let thinking = match params.and_then(|p| p.get("thinking")).and_then(|v| v.as_str()) {
-        Some(s) => Some(s.parse::<ThinkingLevel>()
+    let thinking = match input.get("thinking") {
+        None => None,
+        Some(Value::String(s)) => Some(s.parse::<ThinkingLevel>()
             .map_err(|_| format!("invalid thinking level '{}'", s))?),
-        None => None,
-    };
-    let max_tokens = match params.and_then(|p| p.get("max_tokens")) {
-        Some(v) => {
-            let n = v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
-            Some(n.ok_or_else(|| format!("invalid max_tokens: {}", v))? as usize)
-        }
-        None => None,
+        Some(v) => return Err(format!("invalid thinking level: expected a string, got {}", v)),
     };
 
     let requested: Option<Vec<String>> = match input.get("tools") {
@@ -1578,7 +1567,6 @@ fn resolve_exec_request(
         target,
         model_id: model_id.to_string(),
         thinking,
-        max_tokens,
         label,
         caps: run_caps,
     })

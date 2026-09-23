@@ -620,10 +620,10 @@ fn build_api_key_request(api_key: &str, opts: &RequestOptions, resolved: &media:
 fn build_api_key_body(opts: &RequestOptions, resolved: &media::ResolvedMap) -> Value {
     let contents = build_contents(&opts.messages, &opts.model.id, resolved);
 
-    let max_tokens = opts.max_tokens
-        .unwrap_or_else(|| (opts.model.max_tokens / 3).max(4096));
-
-    let mut generation_config = json!({ "maxOutputTokens": max_tokens });
+    let mut generation_config = json!({});
+    if let Some(max_tokens) = opts.max_tokens {
+        generation_config["maxOutputTokens"] = json!(max_tokens);
+    }
 
     if opts.thinking != ThinkingLevel::Off && opts.model.reasoning {
         if let Some(level_str) = thinking_level_string(opts.thinking, &opts.model.id) {
@@ -663,10 +663,10 @@ fn build_api_key_body(opts: &RequestOptions, resolved: &media::ResolvedMap) -> V
 fn build_cloud_body(variant: GeminiVariant, project_id: &str, opts: &RequestOptions, resolved: &media::ResolvedMap) -> Value {
     let contents = build_contents(&opts.messages, &opts.model.id, resolved);
 
-    let max_tokens = opts.max_tokens
-        .unwrap_or_else(|| (opts.model.max_tokens / 3).max(4096));
-
-    let mut generation_config = json!({ "maxOutputTokens": max_tokens });
+    let mut generation_config = json!({});
+    if let Some(max_tokens) = opts.max_tokens {
+        generation_config["maxOutputTokens"] = json!(max_tokens);
+    }
 
     if opts.thinking != ThinkingLevel::Off && opts.model.reasoning {
         if is_gemini3(&opts.model.id) {

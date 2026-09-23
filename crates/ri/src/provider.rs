@@ -22,6 +22,7 @@ pub struct Model {
     pub name: String,
     pub reasoning: bool,
     pub context_window: usize,
+    /// The model's limit on output tokens in one request.
     pub max_tokens: usize,
     pub cost: ModelCost,
 }
@@ -79,6 +80,9 @@ pub struct RequestOptions {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSchema>,
     pub thinking: ThinkingLevel,
+    /// The caller's cap on output tokens for one request. `None` means no cap
+    /// from the caller. A provider then omits the field, or sends
+    /// `Model::max_tokens` if its API requires a value.
     pub max_tokens: Option<usize>,
     /// Whether to enable all of a model's built-in capabilities (e.g. Gemini's google_search + code_execution).
     pub native_tools: bool,

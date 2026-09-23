@@ -713,8 +713,7 @@ fn build_body(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &
         .map(|m| convert_message(m, &complete, resolved))
         .collect();
 
-    let max_tokens = opts.max_tokens
-        .unwrap_or_else(|| (opts.model.max_tokens / 3).max(4096));
+    let max_tokens = opts.max_tokens.unwrap_or(opts.model.max_tokens);
 
     let mut body = json!({
         "model": opts.model.id,
