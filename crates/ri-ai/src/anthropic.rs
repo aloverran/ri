@@ -946,8 +946,7 @@ fn project(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &med
         wire.push(WireMessage { source: msg.id.clone(), blocks });
     }
 
-    let max_tokens = opts.max_tokens
-        .unwrap_or_else(|| (opts.model.max_tokens / 3).max(4096));
+    let max_tokens = opts.max_tokens.unwrap_or(opts.model.max_tokens);
 
     let mut body = json!({
         "model": opts.model.id,

@@ -709,7 +709,7 @@ async fn run_agent_tool_selection_and_validation() {
     // Default (no tools key) -> everything conveyable, loop.
     let out = f.run("runAgent", json!({
         "context_id": ctx1, "model_id": "stub-model", "label": "worker",
-        "model_params": { "thinking": "high", "max_tokens": 1000 }
+        "thinking": "high"
     })).await;
     assert!(!out.is_error, "unexpected error: {}", text(&out));
     assert!(text(&out).starts_with("Agent loop started on session 'ref_stub_agent'"),
@@ -743,7 +743,6 @@ async fn run_agent_tool_selection_and_validation() {
         let spawned = f.seam.spawned.lock().unwrap();
         assert_eq!(spawned.len(), 3, "three successful spawns");
         assert_eq!(spawned[0].caps, root_caps().transition(), "default = everything conveyable");
-        assert_eq!(spawned[0].max_tokens, Some(1000));
         assert_eq!(spawned[0].thinking.as_ref().map(|t| t.to_string()), Some("high".to_string()));
         assert!(
             matches!(&spawned[0].target, ExecTarget::Fork(c) if c.to_string() == ctx1),
@@ -763,10 +762,16 @@ async fn run_agent_tool_selection_and_validation() {
     assert_eq!(text(&out), "'ctx_nope' is neither a known context nor a ref");
 
     let out = f.run("runAgent", json!({
-        "context_id": ctx1, "model_id": "stub-model", "model_params": { "thinking": "bananas" }
+        "context_id": ctx1, "model_id": "stub-model", "thinking": "bananas"
     })).await;
     assert!(out.is_error);
     assert_eq!(text(&out), "invalid thinking level 'bananas'");
+
+    let out = f.run("runAgent", json!({
+        "context_id": ctx1, "model_id": "stub-model", "thinking": 5
+    })).await;
+    assert!(out.is_error);
+    assert_eq!(text(&out), "invalid thinking level: expected a string, got 5");
 }
 
 #[tokio::test]
