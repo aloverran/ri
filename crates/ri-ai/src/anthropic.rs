@@ -1244,6 +1244,16 @@ enum WireThinking {
 /// the same way, and it has no text to fall back on. An OpenAI item, a
 /// foreign or unknown producer, a token-less block, and any thinking inside a
 /// user-role message go as text.
+///
+/// A Claude block the target cannot read goes as its summary text rather
+/// than as the native block the API would drop, so the model still sees the
+/// earlier model's reasoning. The alternative that would keep a later round
+/// trip intact -- sending every block natively and the summaries in a
+/// message of their own -- is refused by Anthropic's classifier as
+/// `reasoning_extraction`, and the refusal repeats on every later request
+/// that carries the message (verified live 2026-09-23). The cost of text is
+/// that a session that swaps models and swaps back loses the thinking
+/// produced in between.
 fn wire_thinking(
     role: Role,
     target_model: &str,
@@ -1610,6 +1620,20 @@ impl SseInterpreter for AnthropicState {
                     // carries the serving model's list.
                     if let Some(list) = parsed.get("input_transformations") {
                         out.extend(self.deviations_from_transformations(list));
+                    }
+                    // A refusal is an ordinary 200 with no content, so without
+                    // this the turn would end as an empty message and no one
+                    // would learn why. Retrying the same request draws the
+                    // same refusal, so it is an inline error, not an ApiError.
+                    if parsed["delta"]["stop_reason"].as_str() == Some("refusal") {
+                        let details = &parsed["delta"]["stop_details"];
+                        let category = details["category"].as_str().unwrap_or("none given");
+                        let explanation = details["explanation"].as_str().unwrap_or("no explanation given");
+                        tracing::warn!("the model refused the request (category [{}]): {}", category, explanation);
+                        out.push(Ok(StreamEvent::Error(format!(
+                            "The model refused this request (refusal category [{}]): {}",
+                            category, explanation
+                        ))));
                     }
                 }
             }
