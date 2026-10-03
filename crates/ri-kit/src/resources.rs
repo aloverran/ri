@@ -31,8 +31,6 @@ pub struct ContextFile {
 /// User settings from ~/.config/agents/settings.json.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Settings {
-    #[serde(default, rename = "defaultModel")]
-    pub default_model: Option<String>,
     #[serde(default, rename = "defaultThinking")]
     pub default_thinking: Option<String>,
 }
