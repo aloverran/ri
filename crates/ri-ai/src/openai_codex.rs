@@ -839,6 +839,8 @@ impl Wire<'_> {
         for (b, block) in msg.content.iter().enumerate() {
             match block {
                 ContentBlock::Text { text, sig } if msg.role == Role::Assistant => {
+                    // An item id alone is nothing to replay.
+                    if text.is_empty() { continue; }
                     self.flush(role, &mut pending);
                     self.input.push(assistant_message_json(text, sig.as_deref()));
                 }

@@ -881,44 +881,62 @@ fn build_contents(
             Role::User | Role::System => "user",
         };
 
-        // Blocks that keep this message's role accumulate in `parts`; foreign tool
-        // calls that can't be replayed natively accumulate in `downgraded` and are
-        // emitted as a trailing user Content (after this message's prose -- any
-        // intra-message text/call interleaving is flattened), so the model reads
-        // them as external observations rather than its own behavior to imitate.
-        // (A demoted call left in the model turn is few-shot bait: Gemini 3 echoes
-        // the text shape and emits phantom, non-executing "tool calls".)
+        // Blocks that keep this message's role accumulate in `parts`. Anything
+        // that can't be replayed as this model's own protocol -- a foreign tool
+        // call, or thinking from another model -- accumulates in `demoted_parts`
+        // and is emitted as a trailing user Content (after this message's prose;
+        // any intra-message interleaving is flattened), so the model reads it as
+        // an external observation rather than its own behavior to imitate. (A
+        // demotion left in the model turn is few-shot bait: Gemini echoes the
+        // text shape, emitting phantom non-executing "tool calls" or literal
+        // `[thinking: ...]` prose in place of native thought.)
+        //
+        // A `thoughtSignature` is bound to the part it arrived on. Gemini puts a
+        // turn's signature on its first functionCall or on its final text part,
+        // never on the thought summary, and the server rehydrates the turn's
+        // reasoning from that signature alone. A `thought: true` part without a
+        // signature is billed and not read (verified live 2026-10-13 on
+        // gemini-4-argon). So this model's own summaries do not go back: the
+        // sibling part's signature carries them, and the turn's reasoning is
+        // lost only when no emitted part carries one.
+        let is_assistant_message = msg.role == Role::Assistant;
         let mut parts: Vec<Value> = Vec::new();
-        let mut downgraded: Vec<Value> = Vec::new();
+        let mut demoted_parts: Vec<Value> = Vec::new();
+        let mut unsent_thinking_blocks: Vec<usize> = Vec::new();
         for (b, block) in filtered {
             match block {
-                ContentBlock::Text { text, .. } => {
-                    if text.trim().is_empty() { continue; }
-                    parts.push(json!({ "text": text }));
+                ContentBlock::Text { text, sig } => {
+                    // A signed empty part is Gemini's own shape for a turn
+                    // whose visible text ended before its signature arrived.
+                    let token = sig.as_deref().filter(|s| is_assistant_message && is_valid_signature(s));
+                    if text.trim().is_empty() && token.is_none() { continue; }
+                    let mut part = json!({ "text": text });
+                    if let Some(s) = token {
+                        part["thoughtSignature"] = json!(s);
+                    }
+                    parts.push(part);
                 }
                 ContentBlock::Thinking { thinking, replay, model } => {
-                    // A `thoughtSignature` is bound to the model that wrote it,
-                    // so only this model's own token goes back. A Claude or
-                    // OpenAI replay is never a Gemini token, and thinking inside
-                    // a user turn is prose rather than a turn to resume.
+                    // Only this model's own token goes back: a signature from
+                    // another Gemini model is accepted but rehydrates nothing,
+                    // and a Claude or OpenAI replay is never a Gemini token.
+                    let produced_by_this_model = is_assistant_message && model.as_deref() == Some(model_id);
                     let token = match replay {
-                        Some(ri::ThinkingReplay::Signature(s))
-                            if msg.role == Role::Assistant
-                                && model.as_deref() == Some(model_id)
-                                && is_valid_signature(s) => Some(s),
+                        Some(ri::ThinkingReplay::Signature(s)) if produced_by_this_model && is_valid_signature(s) => Some(s),
                         _ => None,
                     };
-                    match token {
-                        Some(s) => parts.push(json!({
-                            "text": thinking, "thought": true, "thoughtSignature": s,
-                        })),
-                        None => match projection::thinking_as_text(thinking) {
+                    if let Some(s) = token {
+                        parts.push(json!({ "text": thinking, "thought": true, "thoughtSignature": s }));
+                    } else if produced_by_this_model {
+                        unsent_thinking_blocks.push(b);
+                    } else {
+                        match projection::thinking_as_text(thinking) {
                             Some(t) => {
                                 deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText });
-                                parts.push(json!({ "text": t }));
+                                demoted_parts.push(json!({ "text": t }));
                             }
                             None => deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent } }),
-                        },
+                        }
                     }
                 }
                 ContentBlock::ToolUse { id, name, input, sig, .. } => {
@@ -931,7 +949,7 @@ fn build_contents(
                     } else {
                         deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolCallDemotedToText });
                         if let Some(t) = block.tool_as_text() {
-                            downgraded.push(json!({ "text": t }));
+                            demoted_parts.push(json!({ "text": t }));
                         }
                     }
                 }
@@ -960,8 +978,13 @@ fn build_contents(
             }
         }
 
+        if !parts.iter().any(|p| p.get("thoughtSignature").is_some()) {
+            for b in unsent_thinking_blocks {
+                deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent } });
+            }
+        }
         push_parts(&mut contents, gemini_role, parts);
-        push_parts(&mut contents, "user", downgraded);
+        push_parts(&mut contents, "user", demoted_parts);
     }
 
     contents
@@ -1343,12 +1366,12 @@ mod tests {
         assert_eq!(contents[0]["role"], "user");
         assert_eq!(contents[0]["parts"][0]["text"], "go");
         assert_eq!(contents[1]["role"], "model");
-        assert_eq!(contents[1]["parts"][0]["text"], "[thinking: claude reasoned]");
-        assert!(contents[1]["parts"][0].get("thoughtSignature").is_none(), "a Claude signature is not a Gemini token");
-        assert_eq!(contents[1]["parts"][1]["text"], "a");
-        assert_eq!(contents[2]["role"], "user", "the later system message rides in place as user text");
-        assert_eq!(contents[2]["parts"][0]["text"], "<system-message>\nAnswer in uppercase.\n</system-message>");
-        assert_eq!(contents[2]["parts"][1]["text"], "more", "the user turn merges into that Content");
+        assert_eq!(contents[1]["parts"].as_array().unwrap().len(), 1, "a Claude thought never rides in the model turn");
+        assert_eq!(contents[1]["parts"][0]["text"], "a");
+        assert_eq!(contents[2]["role"], "user", "the Claude thought and the later system message ride as user text");
+        assert_eq!(contents[2]["parts"][0]["text"], "[thinking: claude reasoned]");
+        assert_eq!(contents[2]["parts"][1]["text"], "<system-message>\nAnswer in uppercase.\n</system-message>");
+        assert_eq!(contents[2]["parts"][2]["text"], "more", "the user turn merges into that Content");
         assert_eq!(contents[3]["role"], "model");
         assert_eq!(contents[3]["parts"][0]["text"], "gemini reasoned");
         assert_eq!(contents[3]["parts"][0]["thought"], true);
@@ -1360,4 +1383,95 @@ mod tests {
             Deviation { message: narrowed, block: None, by: Side::Client, kind: DeviationKind::SystemDemotedToUser },
         ]);
     }
+
+    /// The parts of one streamed Gemini reply, in the shape the API sends
+    /// them: a thought summary without a signature, then the turn's
+    /// signature on its first functionCall or on a trailing empty text part.
+    fn streamed(parts: Vec<Value>, model: &str) -> Vec<ContentBlock> {
+        let mut state = GeminiState::new();
+        let mut accumulator = ri::StreamAccumulator::new(model);
+        let chunk = |candidate: Value| SseEvent {
+            event_type: String::new(),
+            data: json!({ "candidates": [candidate] }).to_string(),
+        };
+        let (last, rest) = parts.split_last().unwrap();
+        for part in rest {
+            for event in state.interpret_sse(&chunk(json!({ "content": { "parts": [part] } }))) {
+                accumulator.feed(&event.unwrap());
+            }
+        }
+        for event in state.interpret_sse(&chunk(json!({ "content": { "parts": [last] }, "finishReason": "STOP" }))) {
+            accumulator.feed(&event.unwrap());
+        }
+        accumulator.finish().content
+    }
+
+    /// A Gemini session continued on the same model: a tool-call turn, its
+    /// results, and a text turn whose signature arrived on an empty part. The
+    /// model's own summaries stay home, every signature goes back on the part
+    /// it arrived on, and nothing it produced is a deviation.
+    #[test]
+    fn gemini_session_continued_on_the_same_model() {
+        let tool_result = |id: &str| ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: vec![ContentBlock::text("fn main() {}")],
+            is_error: false,
+            details: None,
+        };
+        let messages = vec![
+            Message::new(Role::System, vec![ContentBlock::tools(vec![schema("read")])], None),
+            Message::new(Role::User, vec![ContentBlock::text("what is in main.rs")], None),
+            Message::new(Role::Assistant, streamed(vec![
+                json!({ "thought": true, "text": "**Reading the file**" }),
+                json!({ "functionCall": { "name": "read", "args": { "path": "main.rs" } }, "thoughtSignature": "Y2FsbA==" }),
+                json!({ "functionCall": { "name": "read", "args": { "path": "lib.rs" } } }),
+            ], TARGET), None),
+            Message::new(Role::User, vec![tool_result("read_1"), tool_result("read_2")], None),
+            Message::new(Role::Assistant, streamed(vec![
+                json!({ "thought": true, "text": "**Summarizing**" }),
+                json!({ "text": "An empty main." }),
+                json!({ "text": "", "thoughtSignature": "dGV4dA==" }),
+            ], TARGET), None),
+            Message::new(Role::User, vec![ContentBlock::text("and lib.rs?")], None),
+            Message::new(Role::Assistant, streamed(vec![
+                json!({ "thought": true, "text": "**Checking lib.rs**" }),
+                json!({ "text": "", "thoughtSignature": "b25seQ==" }),
+            ], TARGET), None),
+            Message::new(Role::User, vec![ContentBlock::text("go on")], None),
+            Message::new(Role::Assistant, vec![
+                ContentBlock::Thinking { thinking: "**Stored before text signatures were kept**".into(), replay: None, model: Some(TARGET.into()) },
+                ContentBlock::text("lib.rs is empty too."),
+            ], None),
+            Message::new(Role::User, vec![ContentBlock::text("thanks")], None),
+        ];
+        let unsigned_message = messages[8].id.clone();
+
+        let opts = options(messages);
+        let mut deviations: Vec<Deviation> = Vec::new();
+        let body = build_api_key_body(&opts, &media::ResolvedMap::new(), &mut deviations);
+        let contents = body["contents"].as_array().unwrap();
+
+        assert_eq!(contents.len(), 9);
+        assert_eq!(contents[1]["role"], "model");
+        let calls = contents[1]["parts"].as_array().unwrap();
+        assert_eq!(calls.len(), 2, "the thought summary stays home; the signature on the call carries it");
+        assert_eq!(calls[0]["functionCall"]["name"], "read");
+        assert_eq!(calls[0]["thoughtSignature"], "Y2FsbA==");
+        assert!(calls[1].get("thoughtSignature").is_none());
+        assert_eq!(contents[2]["parts"][0]["functionResponse"]["name"], "read");
+        assert_eq!(contents[3]["role"], "model");
+        assert_eq!(contents[3]["parts"][0]["text"], "An empty main.");
+        assert_eq!(contents[3]["parts"][0]["thoughtSignature"], "dGV4dA==", "a signature on an empty trailing part goes back on the text");
+        assert_eq!(contents[3]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(contents[4]["parts"][0]["text"], "and lib.rs?");
+        assert_eq!(contents[5]["role"], "model");
+        assert_eq!(contents[5]["parts"], json!([{ "text": "", "thoughtSignature": "b25seQ==" }]), "a thought-only turn keeps its signed empty part");
+        assert_eq!(contents[6]["parts"][0]["text"], "go on");
+        assert_eq!(contents[7]["parts"], json!([{ "text": "lib.rs is empty too." }]));
+        assert!(!body.to_string().contains("[thinking:"), "the model never reads its own summary as prose");
+        assert_eq!(deviations, vec![
+            Deviation { message: unsigned_message, block: Some(0), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent } },
+        ], "only the turn with no signature on the wire lost its reasoning");
+    }
 }
+

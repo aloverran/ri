@@ -60,7 +60,10 @@ impl StreamAccumulator {
             StreamEvent::TextStart => { self.text_buf.clear(); }
             StreamEvent::TextDelta(d) => { self.text_buf.push_str(d); }
             StreamEvent::TextEnd { sig } => {
-                if !self.text_buf.is_empty() {
+                // Gemini can put a turn's `thoughtSignature` on a text part
+                // with no visible text, so a signed empty block is kept: it
+                // is the only replay token for that turn's reasoning.
+                if !self.text_buf.is_empty() || sig.is_some() {
                     self.content.push(ContentBlock::Text {
                         text: std::mem::take(&mut self.text_buf),
                         sig: sig.clone(),
