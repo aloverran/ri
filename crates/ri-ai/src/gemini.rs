@@ -3,7 +3,7 @@
 // Supports three variants:
 //   Cli:          standard Gemini models via cloudcode-pa.googleapis.com (OAuth)
 //   Antigravity:  Gemini 3 via daily-cloudcode-pa.sandbox.googleapis.com (OAuth)
-//   ApiKey:       Gemini 3 via generativelanguage.googleapis.com (GEMINI_API_KEY env var)
+//   ApiKey:       Gemini 3 and 4 via generativelanguage.googleapis.com (GEMINI_API_KEY env var)
 //
 // OAuth credential management and project discovery are in gemini_auth.rs.
 
@@ -177,14 +177,19 @@ impl LlmProvider for GeminiProvider {
             ],
             GeminiVariant::ApiKey => vec![
                 Model {
+                    id: "gemini-4-argon".into(), name: "Gemini 4 Argon".into(),
+                    reasoning: true, context_window: 1_048_576, max_tokens: 65_536,
+                    cost: ModelCost { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 0.0 },
+                },
+                Model {
                     id: "gemini-3.1-pro-preview".into(), name: "Gemini 3.1 Pro".into(),
                     reasoning: true, context_window: 1_048_576, max_tokens: 65_536,
                     cost: ModelCost { input: 2.0, output: 12.0, cache_read: 0.2, cache_write: 0.375 },
                 },
                 Model {
-                    id: "gemini-3.5-flash".into(), name: "Gemini 3.5 Flash".into(),
+                    id: "gemini-3.8-flash".into(), name: "Gemini 3.8 Flash".into(),
                     reasoning: true, context_window: 1_048_576, max_tokens: 65_536,
-                    cost: ModelCost { input: 1.5, output: 9.0, cache_read: 0.15, cache_write: 0.0 },
+                    cost: ModelCost { input: 1.5, output: 7.5, cache_read: 0.15, cache_write: 0.0 },
                 },
                 Model {
                     id: "gemini-3-flash-preview".into(), name: "Gemini 3 Flash".into(),
@@ -595,8 +600,8 @@ fn build_api_key_request(
     deviations: &mut Vec<Deviation>,
 ) -> reqwest::RequestBuilder {
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
-        opts.model.id, api_key,
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
+        opts.model.id,
     );
 
     let body = build_api_key_body(opts, resolved, deviations);
@@ -605,6 +610,7 @@ fn build_api_key_request(
 
     reqwest::Client::new()
         .post(&url)
+        .header("x-goog-api-key", api_key)
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
         .body(body.to_string())
@@ -623,14 +629,8 @@ fn build_api_key_body(
     if let Some(max_tokens) = opts.max_tokens {
         generation_config["maxOutputTokens"] = json!(max_tokens);
     }
-
-    if opts.thinking != ThinkingLevel::Off && opts.model.reasoning {
-        if let Some(level_str) = thinking_level_string(opts.thinking, &opts.model.id) {
-            generation_config["thinkingConfig"] = json!({
-                "includeThoughts": true,
-                "thinkingLevel": level_str,
-            });
-        }
+    if let Some(config) = build_thinking_config(opts.thinking, &opts.model) {
+        generation_config["thinkingConfig"] = config;
     }
 
     let mut body = json!({
@@ -673,23 +673,8 @@ fn build_cloud_body(
     if let Some(max_tokens) = opts.max_tokens {
         generation_config["maxOutputTokens"] = json!(max_tokens);
     }
-
-    if opts.thinking != ThinkingLevel::Off && opts.model.reasoning {
-        if is_gemini3(&opts.model.id) {
-            if let Some(level_str) = thinking_level_string(opts.thinking, &opts.model.id) {
-                generation_config["thinkingConfig"] = json!({
-                    "includeThoughts": true,
-                    "thinkingLevel": level_str,
-                });
-            }
-        } else {
-            if let Some(budget) = thinking_budget(opts.thinking) {
-                generation_config["thinkingConfig"] = json!({
-                    "includeThoughts": true,
-                    "thinkingBudget": budget,
-                });
-            }
-        }
+    if let Some(config) = build_thinking_config(opts.thinking, &opts.model) {
+        generation_config["thinkingConfig"] = config;
     }
 
     let mut request = json!({ "contents": contents });
@@ -753,26 +738,34 @@ fn build_contents(
     resolved: &media::ResolvedMap,
     deviations: &mut Vec<Deviation>,
 ) -> Vec<Value> {
-    let gemini3 = is_gemini3(model_id);
+    let requires_signature = !is_gemini2(model_id);
     let leading_system = projection::split_leading_system(messages).0.len();
 
     // The set of tool calls we replay as native Gemini protocol (functionCall +
     // functionResponse). A pair qualifies only when both halves are present and,
-    // on Gemini 3 (which validates `thoughtSignature`), the call carries a valid
-    // one. A call produced by another model never has a Gemini signature, so on
-    // Gemini 3 it -- and its result -- fall to the read-only text path; Gemini 2.5
-    // imposes no signature requirement and keeps replaying its own calls natively.
+    // on a model that validates `thoughtSignature`, the first such call in its
+    // message carries a valid one. A call produced by another model never has a
+    // Gemini signature, so its message -- and the results -- fall to the read-only
+    // text path; Gemini 2.5 imposes no signature requirement and keeps replaying
+    // its own calls natively.
     // One set governs both the call and the result so they never disagree --
     // otherwise the model is handed a functionResponse for a call it never sees.
     let complete = ri::complete_tool_pairs(messages);
+    let complete = &complete;
     let native: HashSet<&str> = messages.iter()
-        .flat_map(|m| &m.content)
-        .filter_map(|b| match b {
-            ContentBlock::ToolUse { id, sig, .. }
-                if complete.contains(id.as_str())
-                    && (!gemini3 || sig.as_deref().filter(|s| is_valid_signature(s)).is_some()) =>
-                Some(id.as_str()),
-            _ => None,
+        .flat_map(|m| {
+            let mut calls_with_results = m.content.iter()
+                .filter_map(move |b| match b {
+                    ContentBlock::ToolUse { id, sig, .. } if complete.contains(id.as_str()) =>
+                        Some((id.as_str(), sig.as_deref())),
+                    _ => None,
+                })
+                .peekable();
+            let first_is_signed = calls_with_results.peek()
+                .and_then(|(_, sig)| *sig)
+                .is_some_and(is_valid_signature);
+            let replays_natively = !requires_signature || first_is_signed;
+            calls_with_results.filter(move |_| replays_natively).map(|(id, _)| id)
         })
         .collect();
 
@@ -991,8 +984,8 @@ fn push_parts(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
     contents.push(json!({ "role": role, "parts": parts }));
 }
 
-fn is_gemini3(model_id: &str) -> bool {
-    model_id.starts_with("gemini-3")
+fn is_gemini2(model_id: &str) -> bool {
+    model_id.starts_with("gemini-2")
 }
 
 /// Provider-native tools (search grounding and sandboxed code execution)
@@ -1004,25 +997,27 @@ fn native_gemini_tools() -> Value {
     ])
 }
 
-fn thinking_level_string(level: ThinkingLevel, model_id: &str) -> Option<&'static str> {
-    let is_pro = model_id.contains("3-pro") || model_id.contains("3.1-pro");
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Low => Some("LOW"),
-        ThinkingLevel::Medium => if is_pro { Some("HIGH") } else { Some("MEDIUM") },
-        ThinkingLevel::High => Some("HIGH"),
-        ThinkingLevel::XHigh => Some("HIGH"),
+fn build_thinking_config(level: ThinkingLevel, model: &Model) -> Option<Value> {
+    if !model.reasoning {
+        return None;
     }
-}
-
-fn thinking_budget(level: ThinkingLevel) -> Option<u32> {
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Low => Some(2048),
-        ThinkingLevel::Medium => Some(8192),
-        ThinkingLevel::High => Some(16384),
-        ThinkingLevel::XHigh => Some(32768),
+    if is_gemini2(&model.id) {
+        let thinking_budget = match level {
+            ThinkingLevel::Off => return None,
+            ThinkingLevel::Low => 2048,
+            ThinkingLevel::Medium => 8192,
+            ThinkingLevel::High => 16384,
+            ThinkingLevel::XHigh => 32768,
+        };
+        return Some(json!({ "includeThoughts": true, "thinkingBudget": thinking_budget }));
     }
+    let is_pro = model.id.contains("3-pro") || model.id.contains("3.1-pro");
+    let thinking_level = match level {
+        ThinkingLevel::Off | ThinkingLevel::Low => "LOW",
+        ThinkingLevel::Medium => if is_pro { "HIGH" } else { "MEDIUM" },
+        ThinkingLevel::High | ThinkingLevel::XHigh => "HIGH",
+    };
+    Some(json!({ "includeThoughts": true, "thinkingLevel": thinking_level }))
 }
 
 fn is_valid_signature(sig: &str) -> bool {
@@ -1108,7 +1103,11 @@ impl GeminiState {
 
         if let Some(um) = response.get("usageMetadata") {
             if let Some(n) = um["promptTokenCount"].as_u64() { self.usage.input_tokens = n; }
-            if let Some(n) = um["candidatesTokenCount"].as_u64() { self.usage.output_tokens = n; }
+            let candidates_token_count = um["candidatesTokenCount"].as_u64();
+            let thoughts_token_count = um["thoughtsTokenCount"].as_u64();
+            if candidates_token_count.is_some() || thoughts_token_count.is_some() {
+                self.usage.output_tokens = candidates_token_count.unwrap_or(0) + thoughts_token_count.unwrap_or(0);
+            }
             if let Some(n) = um["cachedContentTokenCount"].as_u64() { self.usage.cache_read_tokens = n; }
             self.usage.extras = Some(um.clone());
         }
@@ -1118,7 +1117,14 @@ impl GeminiState {
             self.emit_usage(&mut out);
             self.done = true;
             match reason {
-                "STOP" | "MAX_TOKENS" => out.push(Ok(StreamEvent::Done)),
+                "STOP" => out.push(Ok(StreamEvent::Done)),
+                "MAX_TOKENS" => {
+                    tracing::warn!("the model stopped at the output token limit (finish reason [MAX_TOKENS])");
+                    out.push(Ok(StreamEvent::Error(
+                        "The model reached the output token limit, so this reply is cut off (finish reason [MAX_TOKENS])".into(),
+                    )));
+                    out.push(Ok(StreamEvent::Done));
+                }
                 other => {
                     out.push(Ok(StreamEvent::Error(format!("Gemini finish reason: {}", other))));
                     out.push(Ok(StreamEvent::Done));
@@ -1174,7 +1180,7 @@ impl GeminiState {
 
             self.current_block = Some(GeminiBlock::ToolCall {
                 id: tool_call_id.clone(),
-                sig: thought_sig,
+                sig: thought_sig.clone(),
             });
 
             out.push(Ok(StreamEvent::ToolCallStart { id: tool_call_id.clone(), name }));
@@ -1184,6 +1190,28 @@ impl GeminiState {
 
             self.finish_block(out);
         }
+
+        if let Some(executable_code) = part.get("executableCode") {
+            let language = executable_code["language"].as_str().unwrap_or_default().to_lowercase();
+            let source = executable_code["code"].as_str().unwrap_or_default();
+            self.emit_text_block(format_fenced_code_block(&language, source), thought_sig.clone(), out);
+        }
+
+        if let Some(execution_result) = part.get("codeExecutionResult") {
+            let output = format_fenced_code_block("text", execution_result["output"].as_str().unwrap_or_default());
+            let text = match execution_result["outcome"].as_str().unwrap_or_default() {
+                "OUTCOME_OK" => output,
+                outcome => format!("Code execution ended with outcome [{outcome}]\n{output}"),
+            };
+            self.emit_text_block(text, thought_sig, out);
+        }
+    }
+
+    fn emit_text_block(&mut self, text: String, sig: Option<String>, out: &mut Vec<Result<StreamEvent, ApiError>>) {
+        self.finish_block(out);
+        out.push(Ok(StreamEvent::TextStart));
+        out.push(Ok(StreamEvent::TextDelta(text)));
+        out.push(Ok(StreamEvent::TextEnd { sig }));
     }
 
     fn finish_block(&mut self, out: &mut Vec<Result<StreamEvent, ApiError>>) {
@@ -1197,6 +1225,12 @@ impl GeminiState {
             }
         }
     }
+}
+
+fn format_fenced_code_block(language: &str, body: &str) -> String {
+    let longest_run = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    format!("{fence}{language}\n{}\n{fence}", body.strip_suffix('\n').unwrap_or(body))
 }
 
 impl SseInterpreter for GeminiState {

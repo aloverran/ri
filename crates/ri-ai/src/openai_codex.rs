@@ -1306,7 +1306,7 @@ impl CodexState {
             }
 
             // -- Response complete --
-            "response.done" | "response.completed" => {
+            "response.done" | "response.completed" | "response.incomplete" => {
                 // Guard: the API may send both event types for the same response.
                 if self.done { return out; }
 
@@ -1330,6 +1330,16 @@ impl CodexState {
                 }
 
                 self.finish_current(&mut out);
+                if event_type == "response.incomplete" || event["response"]["status"].as_str() == Some("incomplete") {
+                    let reason = event.pointer("/response/incomplete_details/reason")
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("none given");
+                    tracing::warn!("the response ended incomplete (incomplete reason [{}])", reason);
+                    out.push(Ok(StreamEvent::Error(format!(
+                        "The response ended before the model finished, so this reply is cut off (incomplete reason [{}])",
+                        reason
+                    ))));
+                }
                 let u = &self.usage;
                 if u.input_tokens > 0 || u.output_tokens > 0 {
                     out.push(Ok(StreamEvent::Usage(u.clone())));

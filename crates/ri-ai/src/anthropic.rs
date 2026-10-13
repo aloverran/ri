@@ -1625,15 +1625,30 @@ impl SseInterpreter for AnthropicState {
                     // this the turn would end as an empty message and no one
                     // would learn why. Retrying the same request draws the
                     // same refusal, so it is an inline error, not an ApiError.
-                    if parsed["delta"]["stop_reason"].as_str() == Some("refusal") {
-                        let details = &parsed["delta"]["stop_details"];
-                        let category = details["category"].as_str().unwrap_or("none given");
-                        let explanation = details["explanation"].as_str().unwrap_or("no explanation given");
-                        tracing::warn!("the model refused the request (category [{}]): {}", category, explanation);
-                        out.push(Ok(StreamEvent::Error(format!(
-                            "The model refused this request (refusal category [{}]): {}",
-                            category, explanation
-                        ))));
+                    match parsed["delta"]["stop_reason"].as_str() {
+                        Some("refusal") => {
+                            let details = &parsed["delta"]["stop_details"];
+                            let category = details["category"].as_str().unwrap_or("none given");
+                            let explanation = details["explanation"].as_str().unwrap_or("no explanation given");
+                            tracing::warn!("the model refused the request (category [{}]): {}", category, explanation);
+                            out.push(Ok(StreamEvent::Error(format!(
+                                "The model refused this request (refusal category [{}]): {}",
+                                category, explanation
+                            ))));
+                        }
+                        Some("max_tokens") => {
+                            tracing::warn!("the model stopped at the output token limit (stop reason [max_tokens])");
+                            out.push(Ok(StreamEvent::Error(
+                                "The model reached the output token limit, so this reply is cut off (stop reason [max_tokens])".into(),
+                            )));
+                        }
+                        Some("model_context_window_exceeded") => {
+                            tracing::warn!("the model stopped at the end of its context window (stop reason [model_context_window_exceeded])");
+                            out.push(Ok(StreamEvent::Error(
+                                "The model reached the end of its context window, so this reply is cut off (stop reason [model_context_window_exceeded])".into(),
+                            )));
+                        }
+                        _ => {}
                     }
                 }
             }
