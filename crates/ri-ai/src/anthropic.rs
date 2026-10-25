@@ -862,10 +862,10 @@ fn project(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &med
     // Only emit structured tool protocol for complete call+result pairs.
     // Orphaned tool blocks from cross-provider contexts are downgraded to text.
     let complete = ri::complete_tool_pairs(&opts.messages);
+    let moved_calls = find_moved_server_calls(rest, &complete);
     let mut deviations: Vec<Deviation> = Vec::new();
 
     let native = native_system_positions(rest, caps.mid_conversation_system);
-    let resolved_in_next_turn = server_calls_resolved_in_next_turn(rest, &native, &complete);
     let declarations = tool_declarations(&opts.messages);
     // Every declaration after the first must sit in a system message that goes
     // in place; otherwise the tool timeline collapses to its final state.
@@ -891,8 +891,11 @@ fn project(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &med
     let mut in_force: Option<&[ToolSchema]> = declarations.first().map(|d| d.tools.as_slice());
     for (i, msg) in rest.iter().enumerate() {
         let index = leading.len() + i;
+        if let Some(calls) = moved_calls.before_reply.get(&i) {
+            push_moved_server_calls(calls, rest, &mut messages, &mut wire, &mut deviations);
+        }
         if msg.role != Role::System {
-            let (value, blocks) = convert_message(msg, &complete, &resolved_in_next_turn, resolved, &opts.model.id, &mut deviations);
+            let (value, blocks) = convert_message(msg, i, &complete, &moved_calls, resolved, &opts.model.id, &mut deviations);
             messages.push(value);
             wire.push(WireMessage { source: msg.id.clone(), blocks });
             continue;
@@ -951,6 +954,7 @@ fn project(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &med
         messages.push(json!({ "role": "system", "content": content }));
         wire.push(WireMessage { source: msg.id.clone(), blocks });
     }
+    push_moved_server_calls(&moved_calls.at_end, rest, &mut messages, &mut wire, &mut deviations);
 
     let max_tokens = opts.max_tokens.unwrap_or(opts.model.max_tokens);
 
@@ -1212,8 +1216,9 @@ fn adaptive_effort(level: ThinkingLevel) -> &'static str {
 /// index behind each wire block.
 fn convert_message(
     msg: &Message,
+    message_index: usize,
     complete: &HashSet<&str>,
-    resolved_in_next_turn: &HashSet<String>,
+    moved_calls: &MovedServerCalls,
     resolved: &media::ResolvedMap,
     target_model: &str,
     deviations: &mut Vec<Deviation>,
@@ -1232,7 +1237,7 @@ fn convert_message(
         .map(|(block_index, block)| projection::read_facet(block, &msg.id, block_index))
         .collect();
     let paired_in_message = paired_server_calls(msg, &facets);
-    let paired = |id: &str| paired_in_message.contains(id) || resolved_in_next_turn.contains(id);
+    let paired = |id: &str| paired_in_message.contains(id) || moved_calls.ids_with_result_in_later_reply.contains(id);
 
     let mut content: Vec<Value> = Vec::new();
     let mut blocks: Vec<usize> = Vec::new();
@@ -1289,6 +1294,10 @@ fn convert_message(
                 deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
                 Some(json!({ "type": "text", "text": block.as_text_or_placeholder() }))
             }
+            BlockKind::ServerCall { .. } if moved_calls.positions.contains(&(message_index, block_index)) => {
+                deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ServerCallMovedToLaterReply });
+                None
+            }
             BlockKind::ServerCall { .. }
                 if is_assistant
                     && facet
@@ -1322,74 +1331,116 @@ fn convert_message(
     (json!({ "role": role, "content": content }), blocks)
 }
 
-/// The ids of the Anthropic server calls left without a result at the end of
-/// an assistant message that the API resolves in the next turn.
+/// The Anthropic server calls that go with a later reply rather than with
+/// the message that holds them.
 ///
 /// When a reply calls a client tool beside a server tool, the API stops for
-/// the client call before it runs the server call. It runs the server call
-/// when the request ends with a user message that holds only the client
-/// results, and it returns the result at the start of the next reply. It
-/// takes the pending call back only in that shape: the next message holds
-/// tool results and nothing else, and it is either the last message or the
-/// one before the reply that holds the server result. A system message that
-/// goes in place may stand between them; any other message there, text
-/// beside the results included, makes it refuse the call.
-fn server_calls_resolved_in_next_turn(messages: &[Message], native_system: &[bool], complete: &HashSet<&str>) -> HashSet<String> {
-    let server_ids = |msg: &Message| {
-        let mut calls = HashSet::new();
-        let mut results = HashSet::new();
+/// the client call before it runs the server call, and it runs the server
+/// call at the start of the next reply. Such a call therefore goes as its
+/// own assistant message right before the reply that holds its result, which
+/// is the request that reply was written under. While no reply holds the
+/// result, the call goes as that message at the end of the request, so the
+/// API runs it now. That is right only while this request asks for the
+/// reply the call belongs to: the call's message holds a client call with its
+/// result, and no assistant message follows it. A model's reply and another
+/// assistant message, such as a voice's note, look alike, so after either
+/// the call goes as text.
+struct MovedServerCalls {
+    /// The (message, block) position of every call that goes elsewhere.
+    positions: HashSet<(usize, usize)>,
+    /// The calls that go right before the reply at a message index.
+    before_reply: HashMap<usize, Vec<(usize, usize)>>,
+    /// The calls that go at the end of the request.
+    at_end: Vec<(usize, usize)>,
+    /// The ids of the results whose call goes right before their reply.
+    ids_with_result_in_later_reply: HashSet<String>,
+}
+
+fn find_moved_server_calls(messages: &[Message], complete: &HashSet<&str>) -> MovedServerCalls {
+    let mut first_result_message: HashMap<String, usize> = HashMap::new();
+    for (j, msg) in messages.iter().enumerate().filter(|(_, m)| projection::wire_role(m) == Role::Assistant) {
         for block in &msg.content {
-            let BlockKind::ServerCall { input, output, .. } = &block.kind else { continue };
-            let Some(Ok(facet)) = block.facet::<AnthropicBlockFacet>() else { continue };
-            match (input, output, facet.id, facet.tool_use_id) {
-                (Some(_), None, Some(id), None) => {
-                    calls.insert(id);
+            if let Some(ServerCallPart::Result(id)) = find_server_call_part(block) {
+                first_result_message.entry(id).or_insert(j);
+            }
+        }
+    }
+
+    let mut moved_calls = MovedServerCalls { positions: HashSet::new(), before_reply: HashMap::new(), at_end: Vec::new(), ids_with_result_in_later_reply: HashSet::new() };
+    for (i, msg) in messages.iter().enumerate().filter(|(_, m)| projection::wire_role(m) == Role::Assistant) {
+        let asks_for_next_reply = msg.content.iter().any(|b| matches!(&b.kind, BlockKind::ToolUse { id, .. } if complete.contains(id.as_str())))
+            && messages[i + 1..].iter().all(|m| projection::wire_role(m) != Role::Assistant);
+        for (b, block) in msg.content.iter().enumerate() {
+            let Some(ServerCallPart::Call(id)) = find_server_call_part(block) else { continue };
+            match first_result_message.get(&id) {
+                Some(&j) if j > i => {
+                    moved_calls.positions.insert((i, b));
+                    moved_calls.before_reply.entry(j).or_default().push((i, b));
+                    moved_calls.ids_with_result_in_later_reply.insert(id);
                 }
-                (None, Some(_), None, Some(id)) => {
-                    results.insert(id);
+                None if asks_for_next_reply => {
+                    moved_calls.positions.insert((i, b));
+                    moved_calls.at_end.push((i, b));
                 }
                 _ => {}
             }
         }
-        (calls, results)
-    };
-    let holds_only_tool_results = |msg: &Message| {
-        msg.role == Role::User
-            && !msg.content.is_empty()
-            && msg.content.iter().all(|b| matches!(&b.kind, BlockKind::ToolResult { tool_use_id, .. } if complete.contains(tool_use_id.as_str())))
-    };
+    }
+    moved_calls
+}
 
-    let next_outside_system_in_place = |from: usize| (from..messages.len()).find(|&j| !native_system[j]);
+/// One half of an Anthropic server call, by the id that pairs the halves,
+/// when the block is in a shape `build_wire_block` rebuilds.
+enum ServerCallPart {
+    Call(String),
+    Result(String),
+}
 
-    let mut resolved = HashSet::new();
-    for (i, msg) in messages.iter().enumerate() {
-        if projection::wire_role(msg) != Role::Assistant {
-            continue;
-        }
-        let (calls, results) = server_ids(msg);
-        let pending = calls.difference(&results);
-        let Some(results_index) = next_outside_system_in_place(i + 1) else { continue };
-        if !holds_only_tool_results(&messages[results_index]) {
-            continue;
-        }
-        match next_outside_system_in_place(results_index + 1).map(|j| &messages[j]) {
-            None => resolved.extend(pending.cloned()),
-            Some(reply) if projection::wire_role(reply) == Role::Assistant => {
-                let (_, later_results) = server_ids(reply);
-                resolved.extend(pending.filter(|id| later_results.contains(*id)).cloned());
+fn find_server_call_part(block: &ContentBlock) -> Option<ServerCallPart> {
+    let BlockKind::ServerCall { input, output, .. } = &block.kind else { return None };
+    let facet = block.facet::<AnthropicBlockFacet>()?.ok()?;
+    match (input, output, facet.id, facet.tool_use_id) {
+        (Some(_), None, Some(id), None) => Some(ServerCallPart::Call(id)),
+        (None, Some(_), None, Some(id)) => Some(ServerCallPart::Result(id)),
+        _ => None,
+    }
+}
+
+/// Send server calls that go with a later reply, one assistant message per
+/// message they came from. The API combines consecutive assistant messages
+/// into one turn.
+fn push_moved_server_calls(
+    calls: &[(usize, usize)],
+    messages: &[Message],
+    request_messages: &mut Vec<Value>,
+    wire: &mut Vec<WireMessage>,
+    deviations: &mut Vec<Deviation>,
+) {
+    for group in calls.chunk_by(|a, b| a.0 == b.0) {
+        let msg = &messages[group[0].0];
+        let mut content = Vec::new();
+        let mut blocks = Vec::new();
+        for &(_, b) in group {
+            let block = &msg.content[b];
+            let facet = projection::read_facet::<AnthropicBlockFacet>(block, &msg.id, b);
+            if let Some(wire_block) = build_wire_block_for_request(block, facet.as_ref(), None, msg, b, deviations) {
+                content.push(wire_block);
+                blocks.push(b);
             }
-            Some(_) => {}
+        }
+        if !content.is_empty() {
+            request_messages.push(json!({ "role": "assistant", "content": content }));
+            wire.push(WireMessage { source: msg.id.clone(), blocks });
         }
     }
-    resolved
 }
 
 /// The ids of the Anthropic server calls in a message whose call and result
 /// are both in it, each in a shape `build_wire_block` rebuilds. The API
-/// refuses a call without its result unless the next turn resolves it; see
-/// `server_calls_resolved_in_next_turn`. The API refuses a call without its result: a turn paused
-/// at the continuation cap, or a stream that broke, leaves one behind, and
-/// its pair goes as text.
+/// refuses a call without its result: a turn paused at the continuation cap,
+/// or a stream that broke, leaves one behind, and its pair goes as text. A
+/// call the API ran in a later reply goes with that reply; see
+/// `MovedServerCalls`.
 fn paired_server_calls<'a>(msg: &Message, facets: &'a [Option<AnthropicBlockFacet>]) -> HashSet<&'a str> {
     let mut calls = HashSet::new();
     let mut results = HashSet::new();
@@ -3030,13 +3081,12 @@ data: {"type":"message_stop"}
     }
 
     /// A reply that calls a client tool beside a web fetch, as Opus does.
-    /// The API stops for the client call before it runs the fetch. While the
-    /// client result is the last message, the fetch goes back as it was, so
-    /// the API runs it and opens the next reply with its result; afterwards
-    /// the call and its result stay native across the two replies, also
-    /// with a system message in place after the client result. A user
-    /// message beside the client result makes the API refuse the call, so
-    /// there it goes as text.
+    /// The API stops for the client call before it runs the fetch and runs
+    /// it at the start of the next reply. So the fetch goes at the end of the
+    /// request that asks for that reply, and later right before the reply
+    /// that holds its result, whatever stands between. Once another
+    /// assistant message follows without the result, the API will not run
+    /// the fetch, and it goes as text.
     #[test]
     fn fetch_called_beside_a_client_tool() {
         let fetch_call = attach_anthropic_facet(
@@ -3050,33 +3100,32 @@ data: {"type":"message_stop"}
         let question = user("fetch releases.rs and read /etc/hostname");
         let paired_reply = assistant(vec![fetch_call, ContentBlock::tool_use("toolu_1", "read", json!({ "path": "/etc/hostname" }))]);
         let client_result = Message::new(Role::User, vec![ContentBlock::tool_result_text("toolu_1", "brain", false, None)], None);
+        let reminder = user("<system-reminder>time: now</system-reminder>");
+        let voice_note = assistant(vec![ContentBlock::text("[Voice: Notes] Check the beta date too.")]);
         let next_reply = assistant(vec![fetch_result, ContentBlock::text("Stable is 1.99.1.")]);
+        let moved = Deviation { message: paired_reply.id.clone(), block: Some(0), by: Side::Client, kind: DeviationKind::ServerCallMovedToLaterReply };
+        let types = |message: &Value| -> Vec<String> { message["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap().to_string()).collect() };
 
-        let p = projected("claude-opus-5-5", vec![question.clone(), paired_reply.clone(), client_result.clone()]);
-        assert_eq!(p.body["messages"][1]["content"][0]["type"], "server_tool_use", "the API runs the fetch now");
-        assert!(p.deviations.is_empty(), "{:?}", p.deviations);
+        for model in ["claude-opus-5-5", "claude-haiku-4-5-20251001"] {
+            let p = projected(model, vec![question.clone(), paired_reply.clone(), client_result.clone(), reminder.clone()]);
+            let sent = p.body["messages"].as_array().unwrap();
+            assert_eq!(types(&sent[1]), ["tool_use"]);
+            assert_eq!(sent.last().unwrap()["role"], "assistant");
+            assert_eq!(types(sent.last().unwrap()), ["server_tool_use"], "{model} runs the fetch now");
+            assert_eq!(p.deviations, vec![moved.clone()]);
+        }
 
-        let reminder = system(vec![ContentBlock::text("<system-reminder>time: now</system-reminder>")]);
-        let p = projected("claude-opus-5-5", vec![question.clone(), paired_reply.clone(), client_result.clone(), reminder.clone(), next_reply.clone(), user("thanks")]);
-        assert_eq!(p.body["messages"][3]["role"], "system");
-        assert_eq!(p.body["messages"][1]["content"][0]["type"], "server_tool_use", "a system message in place keeps the turn whole");
-        assert_eq!(p.body["messages"][4]["content"][0]["type"], "web_fetch_tool_result");
-        let p = projected("claude-haiku-4-5-20251001", vec![question.clone(), paired_reply.clone(), client_result.clone(), reminder]);
-        assert_eq!(p.body["messages"][1]["content"][0]["type"], "text", "Haiku reads the reminder as user text, which the API refuses beside a pending call");
+        let p = projected("claude-opus-5-5", vec![question.clone(), paired_reply.clone(), client_result.clone(), reminder.clone(), voice_note.clone(), next_reply, user("thanks")]);
+        let sent = p.body["messages"].as_array().unwrap();
+        assert_eq!(types(&sent[1]), ["tool_use"]);
+        assert_eq!(types(&sent[4]), ["text"], "the voice's note stays where it was");
+        assert_eq!(types(&sent[5]), ["server_tool_use"]);
+        assert_eq!(types(&sent[6]), ["web_fetch_tool_result", "text"]);
+        assert_eq!(p.deviations, vec![moved]);
 
-        let p = projected("claude-opus-5-5", vec![question.clone(), paired_reply.clone(), client_result.clone(), next_reply.clone(), user("thanks")]);
-        assert_eq!(p.body["messages"][1]["content"][0]["type"], "server_tool_use");
-        assert_eq!(p.body["messages"][3]["content"][0]["type"], "web_fetch_tool_result");
-        assert!(p.deviations.is_empty(), "{:?}", p.deviations);
-
-        let interrupted = vec![question.clone(), paired_reply.clone(), client_result.clone(), user("also say hi"), next_reply.clone()];
-        let p = projected("claude-opus-5-5", interrupted);
-        assert_eq!(p.body["messages"][1]["content"][0]["type"], "text");
-        assert_eq!(p.body["messages"][4]["content"][0]["type"], "text");
-        let kinds: Vec<&DeviationKind> = p.deviations.iter().map(|d| &d.kind).collect();
-        assert_eq!(kinds, vec![&DeviationKind::ServerCallDemotedToText, &DeviationKind::ServerCallDemotedToText]);
-
-        let p = projected("claude-opus-5-5", vec![question, paired_reply, client_result, assistant(vec![ContentBlock::text("brain")]), user("and the fetch?")]);
-        assert_eq!(p.body["messages"][1]["content"][0]["type"], "text", "the reply after the client result never held the fetch result");
+        let p = projected("claude-opus-5-5", vec![question, paired_reply.clone(), client_result, reminder, voice_note]);
+        let sent = p.body["messages"].as_array().unwrap();
+        assert_eq!(sent[1]["content"][0]["text"], "[server call: web_fetch] {\"url\":\"https://releases.rs/\"}\n[no result: Anthropic stopped before it returned a result for this call, so the call may not have run]");
+        assert_eq!(p.deviations, vec![Deviation { message: paired_reply.id.clone(), block: Some(0), by: Side::Client, kind: DeviationKind::ServerCallDemotedToText }]);
     }
 }

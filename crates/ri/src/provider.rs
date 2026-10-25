@@ -154,6 +154,9 @@ pub enum DeviationKind {
     /// A server call was sent as labeled text, because the target cannot
     /// take it as its own API's block.
     ServerCallDemotedToText,
+    /// A server call was sent with the later reply that holds its result,
+    /// because the API ran it at the start of that reply.
+    ServerCallMovedToLaterReply,
     /// A block of a type its provider does not read was left out, because
     /// only the API that sent it can take it back.
     UnparsedBlockDropped,
