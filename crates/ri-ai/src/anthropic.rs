@@ -862,10 +862,10 @@ fn project(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &med
     // Only emit structured tool protocol for complete call+result pairs.
     // Orphaned tool blocks from cross-provider contexts are downgraded to text.
     let complete = ri::complete_tool_pairs(&opts.messages);
-    let resolved_in_next_turn = server_calls_resolved_in_next_turn(rest, &complete);
     let mut deviations: Vec<Deviation> = Vec::new();
 
     let native = native_system_positions(rest, caps.mid_conversation_system);
+    let resolved_in_next_turn = server_calls_resolved_in_next_turn(rest, &native, &complete);
     let declarations = tool_declarations(&opts.messages);
     // Every declaration after the first must sit in a system message that goes
     // in place; otherwise the tool timeline collapses to its final state.
@@ -1331,9 +1331,10 @@ fn convert_message(
 /// results, and it returns the result at the start of the next reply. It
 /// takes the pending call back only in that shape: the next message holds
 /// tool results and nothing else, and it is either the last message or the
-/// one before the reply that holds the server result. Any other message
-/// there, text beside the results included, makes it refuse the call.
-fn server_calls_resolved_in_next_turn(messages: &[Message], complete: &HashSet<&str>) -> HashSet<String> {
+/// one before the reply that holds the server result. A system message that
+/// goes in place may stand between them; any other message there, text
+/// beside the results included, makes it refuse the call.
+fn server_calls_resolved_in_next_turn(messages: &[Message], native_system: &[bool], complete: &HashSet<&str>) -> HashSet<String> {
     let server_ids = |msg: &Message| {
         let mut calls = HashSet::new();
         let mut results = HashSet::new();
@@ -1358,6 +1359,8 @@ fn server_calls_resolved_in_next_turn(messages: &[Message], complete: &HashSet<&
             && msg.content.iter().all(|b| matches!(&b.kind, BlockKind::ToolResult { tool_use_id, .. } if complete.contains(tool_use_id.as_str())))
     };
 
+    let next_outside_system_in_place = |from: usize| (from..messages.len()).find(|&j| !native_system[j]);
+
     let mut resolved = HashSet::new();
     for (i, msg) in messages.iter().enumerate() {
         if projection::wire_role(msg) != Role::Assistant {
@@ -1365,10 +1368,11 @@ fn server_calls_resolved_in_next_turn(messages: &[Message], complete: &HashSet<&
         }
         let (calls, results) = server_ids(msg);
         let pending = calls.difference(&results);
-        if !messages.get(i + 1).is_some_and(holds_only_tool_results) {
+        let Some(results_index) = next_outside_system_in_place(i + 1) else { continue };
+        if !holds_only_tool_results(&messages[results_index]) {
             continue;
         }
-        match messages.get(i + 2) {
+        match next_outside_system_in_place(results_index + 1).map(|j| &messages[j]) {
             None => resolved.extend(pending.cloned()),
             Some(reply) if projection::wire_role(reply) == Role::Assistant => {
                 let (_, later_results) = server_ids(reply);
@@ -3029,7 +3033,8 @@ data: {"type":"message_stop"}
     /// The API stops for the client call before it runs the fetch. While the
     /// client result is the last message, the fetch goes back as it was, so
     /// the API runs it and opens the next reply with its result; afterwards
-    /// the call and its result stay native across the two replies. A user
+    /// the call and its result stay native across the two replies, also
+    /// with a system message in place after the client result. A user
     /// message beside the client result makes the API refuse the call, so
     /// there it goes as text.
     #[test]
@@ -3050,6 +3055,14 @@ data: {"type":"message_stop"}
         let p = projected("claude-opus-5-5", vec![question.clone(), paired_reply.clone(), client_result.clone()]);
         assert_eq!(p.body["messages"][1]["content"][0]["type"], "server_tool_use", "the API runs the fetch now");
         assert!(p.deviations.is_empty(), "{:?}", p.deviations);
+
+        let reminder = system(vec![ContentBlock::text("<system-reminder>time: now</system-reminder>")]);
+        let p = projected("claude-opus-5-5", vec![question.clone(), paired_reply.clone(), client_result.clone(), reminder.clone(), next_reply.clone(), user("thanks")]);
+        assert_eq!(p.body["messages"][3]["role"], "system");
+        assert_eq!(p.body["messages"][1]["content"][0]["type"], "server_tool_use", "a system message in place keeps the turn whole");
+        assert_eq!(p.body["messages"][4]["content"][0]["type"], "web_fetch_tool_result");
+        let p = projected("claude-haiku-4-5-20251001", vec![question.clone(), paired_reply.clone(), client_result.clone(), reminder]);
+        assert_eq!(p.body["messages"][1]["content"][0]["type"], "text", "Haiku reads the reminder as user text, which the API refuses beside a pending call");
 
         let p = projected("claude-opus-5-5", vec![question.clone(), paired_reply.clone(), client_result.clone(), next_reply.clone(), user("thanks")]);
         assert_eq!(p.body["messages"][1]["content"][0]["type"], "server_tool_use");

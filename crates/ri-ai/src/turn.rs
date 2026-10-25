@@ -70,7 +70,13 @@ impl Turn {
                 Some(b) => format!("[{}] block {}", d.message, b),
                 None => format!("[{}]", d.message),
             };
+            // The API drops a thinking block on every request after its
+            // prefix changed. That drop is expected, so it logs at debug.
+            let is_thinking_dropped_for_prefix_change = matches!(d.kind, ri::DeviationKind::ThinkingDropped { reason: ri::DropReason::PrefixChanged });
             match d.by {
+                ri::Side::Server if is_thinking_dropped_for_prefix_change => tracing::debug!(
+                    parent: &span, "the API changed the input at {}: {:?}", site, d.kind
+                ),
                 ri::Side::Server => tracing::warn!(
                     parent: &span, "the API changed the input at {}: {:?}", site, d.kind
                 ),
