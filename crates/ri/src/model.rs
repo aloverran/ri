@@ -116,8 +116,9 @@ impl Message {
     /// Full human-readable rendering for readMessage output.
     ///
     /// Unlike `summarize()` (which targets ~150 chars), this shows the complete
-    /// text content of every block. Opaque replay blobs are replaced with a
-    /// size indicator so they never blow up context windows.
+    /// text content of every block. A block facet shows its short values in
+    /// full and only the size of each long one, so opaque provider data never
+    /// blows up context windows.
     pub fn display(&self) -> String {
         let role_tag = match self.role {
             Role::System => "system",
@@ -150,48 +151,33 @@ pub enum Role {
     Assistant,
 }
 
-/// Provider-specific data needed to replay a thinking block to its originating model.
+/// A typed piece of content within a message: its canonical kind, plus an
+/// open `meta` for facets.
 ///
-/// Claude and Gemini produce compact cryptographic signatures (~1-3KB).
-/// OpenAI produces an encrypted JSON blob containing the full reasoning
-/// content (can be hundreds of KB) which must be sent back verbatim.
+/// The kind is ri's own form of the content, which every provider reads.
+/// `meta` carries facets, such as a provider's record of the fields its API
+/// needs back on a later turn. Core never reads block meta. A block without
+/// meta serializes exactly as its kind alone, so the field costs nothing on
+/// disk until a facet is set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum ThinkingReplay {
-    /// Compact cryptographic token (Anthropic `signature`, Gemini `thoughtSignature`).
-    Signature(String),
-    /// Full encrypted reasoning item JSON (OpenAI). Opaque and large.
-    Encrypted(String),
-    /// The opaque `data` of an Anthropic `redacted_thinking` block. The block
-    /// has no readable text; the token is the whole block, and it must go back
-    /// in place with the rest of the turn.
-    Redacted(String),
+pub struct ContentBlock {
+    #[serde(flatten)]
+    pub kind: BlockKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
 }
 
-/// A typed piece of content within a message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The canonical content of a block, stored under the block's `type` tag.
+///
+/// Text and thinking may be empty when a facet carries the block's data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentBlock {
+pub enum BlockKind {
     Text {
         text: String,
-        /// Provider signature for replaying this block to the originating model.
-        /// Gemini: `thoughtSignature`. Anthropic: `signature`. OpenAI: item id.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
     },
     Thinking {
         thinking: String,
-        /// Provider-specific replay data. See `ThinkingReplay` for why this
-        /// is an enum rather than a plain string.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        replay: Option<ThinkingReplay>,
-        /// The id of the model that produced the block. A replay token is
-        /// meaningful only to its producer and to the models that read that
-        /// producer's blocks, so a provider consults this before sending the
-        /// token back. `None` on blocks written before the field existed; a
-        /// harness fills it from the message's `meta.model` before a request.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
     },
     /// The tool set in force from this message onward. The last `Tools` block
     /// in list order is the declared set; a list with none declares no tools.
@@ -213,10 +199,6 @@ pub enum ContentBlock {
         id: String,
         name: String,
         input: serde_json::Value,
-        /// Provider signature for replaying this block to the originating model.
-        /// Gemini: `thoughtSignature` (required -- 400 error if omitted).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sig: Option<String>,
     },
     ToolResult {
         #[serde(rename = "toolUseId")]
@@ -235,23 +217,26 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<serde_json::Value>,
     },
-    // Catch-all for unknown block types -- preserves round-trip.
-    #[serde(untagged)]
-    Unknown(serde_json::Value),
+}
+
+impl From<BlockKind> for ContentBlock {
+    fn from(kind: BlockKind) -> Self {
+        Self { kind, meta: None }
+    }
 }
 
 impl ContentBlock {
     pub fn text(s: impl Into<String>) -> Self {
-        ContentBlock::Text { text: s.into(), sig: None }
+        BlockKind::Text { text: s.into() }.into()
     }
 
     pub fn thinking(s: impl Into<String>) -> Self {
-        ContentBlock::Thinking { thinking: s.into(), replay: None, model: None }
+        BlockKind::Thinking { thinking: s.into() }.into()
     }
 
     /// A declaration of the tool set in force from this point onward.
     pub fn tools(tools: Vec<crate::tool::ToolSchema>) -> Self {
-        ContentBlock::Tools { tools }
+        BlockKind::Tools { tools }.into()
     }
 
     /// A reference to a binary blob in the content-addressed store. Carries
@@ -259,43 +244,50 @@ impl ContentBlock {
     /// `name`, `size`) to render a placeholder without ever touching the
     /// bytes.
     pub fn blob(media_type: impl Into<String>, hash: BlobHash, name: Option<String>, size: u64) -> Self {
-        ContentBlock::Blob { media_type: media_type.into(), hash, name, size }
+        BlockKind::Blob { media_type: media_type.into(), hash, name, size }.into()
     }
 
     pub fn tool_use(id: impl Into<String>, name: impl Into<String>, input: serde_json::Value) -> Self {
-        ContentBlock::ToolUse { id: id.into(), name: name.into(), input, sig: None }
+        BlockKind::ToolUse { id: id.into(), name: name.into(), input }.into()
     }
 
     pub fn tool_result(tool_use_id: impl Into<String>, content: Vec<ContentBlock>, is_error: bool, details: Option<serde_json::Value>) -> Self {
-        ContentBlock::ToolResult { tool_use_id: tool_use_id.into(), content, is_error, details }
+        BlockKind::ToolResult { tool_use_id: tool_use_id.into(), content, is_error, details }.into()
     }
 
     pub fn tool_result_text(tool_use_id: impl Into<String>, text: impl Into<String>, is_error: bool, details: Option<serde_json::Value>) -> Self {
-        ContentBlock::ToolResult {
-            tool_use_id: tool_use_id.into(),
-            content: vec![ContentBlock::text(text)],
-            is_error,
-            details,
-        }
+        Self::tool_result(tool_use_id, vec![ContentBlock::text(text)], is_error, details)
     }
 
     pub fn error(s: impl Into<String>) -> Self {
-        ContentBlock::Error { message: s.into(), details: None }
+        BlockKind::Error { message: s.into(), details: None }.into()
     }
 
     pub fn error_with_details(s: impl Into<String>, details: serde_json::Value) -> Self {
-        ContentBlock::Error { message: s.into(), details: Some(details) }
+        BlockKind::Error { message: s.into(), details: Some(details) }.into()
+    }
+
+    /// The error block for a tool call the response ended before the model
+    /// finished. It holds the arguments as far as they arrived. The model
+    /// never finished the call, so the call must not run, and it is not a
+    /// `ToolUse`.
+    pub fn error_for_unfinished_tool_call(id: impl Into<String>, name: impl Into<String>, partial_arguments: impl Into<String>) -> Self {
+        let name = name.into();
+        Self::error_with_details(
+            format!("The response ended before the call to [{name}] was complete, so the call was not run."),
+            serde_json::json!({ "tool_use_id": id.into(), "tool": name, "partial_arguments": partial_arguments.into() }),
+        )
     }
 
     /// Text representation of a tool block for contexts where structured
     /// tool protocol can't be emitted (orphaned call/result pairs crossing
     /// provider boundaries). Returns None for non-tool blocks.
     pub fn tool_as_text(&self) -> Option<String> {
-        match self {
-            ContentBlock::ToolUse { name, input, .. } => {
+        match &self.kind {
+            BlockKind::ToolUse { name, input, .. } => {
                 Some(format!("[tool call: {}({})]", name, input))
             }
-            ContentBlock::ToolResult { content, is_error, .. } => {
+            BlockKind::ToolResult { content, is_error, .. } => {
                 // Render every inner block (this is the design's third flatten
                 // site): a Blob with no text becomes its `[attachment ...]`
                 // placeholder rather than vanishing. Genuinely-empty results
@@ -321,91 +313,73 @@ impl ContentBlock {
     /// `summarize()`. This is the exception path, not the norm -- the norm
     /// is to inject the actual bytes.
     pub fn as_text_or_placeholder(&self) -> String {
-        match self {
-            ContentBlock::Text { text, .. } => text.clone(),
-            ContentBlock::Blob { media_type, name, size, .. } => {
+        match &self.kind {
+            BlockKind::Text { text } => text.clone(),
+            BlockKind::Blob { media_type, name, size, .. } => {
                 blob_placeholder(media_type, name.as_deref(), *size)
             }
-            other => other.summarize(),
+            _ => self.summarize(),
         }
     }
 
-
     pub fn summarize(&self) -> String {
-        match self {
-            ContentBlock::Text { text, .. } => {
+        match &self.kind {
+            BlockKind::Text { text } => {
                 truncate_with_ellipsis(text, SUMMARY_WIDTH)
             }
-            ContentBlock::Thinking { thinking, .. } => {
+            BlockKind::Thinking { thinking } => {
                 let tag = "[thinking] ";
                 let body = truncate_with_ellipsis(thinking, SUMMARY_WIDTH - tag.len());
                 format!("{tag}{body}")
             }
-            ContentBlock::Blob { .. } => {
+            BlockKind::Blob { .. } => {
                 self.as_text_or_placeholder()
             }
-            ContentBlock::ToolUse { name, input, .. } => {
+            BlockKind::ToolUse { name, input, .. } => {
                 let tag = format!("[tool: {name}] ");
                 let body = truncate_with_ellipsis(&input.to_string(), SUMMARY_WIDTH.saturating_sub(tag.len()));
                 format!("{tag}{body}")
             }
-            ContentBlock::ToolResult { is_error, content, .. } => {
+            BlockKind::ToolResult { is_error, content, .. } => {
                 let tag = if *is_error { "[tool error] " } else { "[tool result] " };
-                let inner: String = content.iter().map(|b| match b {
-                    ContentBlock::Text { text, .. } => text.as_str(),
+                let inner: String = content.iter().map(|b| match &b.kind {
+                    BlockKind::Text { text } => text.as_str(),
                     _ => "",
                 }).collect::<Vec<_>>().join(" ");
                 let body = truncate_with_ellipsis(&inner, SUMMARY_WIDTH - tag.len());
                 format!("{tag}{body}")
             }
-            ContentBlock::Error { message, .. } => {
+            BlockKind::Error { message, .. } => {
                 let tag = "[error] ";
                 let body = truncate_with_ellipsis(message, SUMMARY_WIDTH - tag.len());
                 format!("{tag}{body}")
             }
-            ContentBlock::Tools { tools } => {
+            BlockKind::Tools { tools } => {
                 let tag = "[tools] ";
                 let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
                 let body = if names.is_empty() { "(none)".to_string() } else { names.join(", ") };
                 format!("{tag}{}", truncate_with_ellipsis(&body, SUMMARY_WIDTH - tag.len()))
             }
-            ContentBlock::Unknown(v) => {
-                truncate_with_ellipsis(&v.to_string(), SUMMARY_WIDTH)
-            }
         }
     }
 }
 
-/// Format a content block for full-content readMessage display.
+/// Format a content block for full-content readMessage display. Facet
+/// values are API data, often opaque and large, so a long value shows only
+/// its size.
 fn display_block(out: &mut String, block: &ContentBlock) {
-    match block {
-        ContentBlock::Text { text, .. } => {
+    match &block.kind {
+        BlockKind::Text { text } => {
             out.push_str("--- text ---\n");
             out.push_str(text);
             out.push('\n');
         }
-        ContentBlock::Thinking { thinking, replay, model } => {
+        BlockKind::Thinking { thinking } => {
             out.push_str("--- thinking ---\n");
             out.push_str(thinking);
             out.push('\n');
-            let producer = model.as_deref().map(|m| format!(" by {m}")).unwrap_or_default();
-            match replay {
-                Some(ThinkingReplay::Signature(s)) => {
-                    let size = format_byte_size(s.len());
-                    out.push_str(&format!("(replay: signature{producer}, {})\n", size));
-                }
-                Some(ThinkingReplay::Encrypted(s)) => {
-                    let size = format_byte_size(s.len());
-                    out.push_str(&format!("(replay: encrypted{producer}, {} -- not shown)\n", size));
-                }
-                Some(ThinkingReplay::Redacted(s)) => {
-                    let size = format_byte_size(s.len());
-                    out.push_str(&format!("(replay: redacted{producer}, {} -- not shown)\n", size));
-                }
-                None => {}
-            }
         }
-        ContentBlock::Tools { tools } => {
+        BlockKind::Tools { tools } => {
             out.push_str("--- tools ---\n");
             if tools.is_empty() {
                 out.push_str("(none)\n");
@@ -414,51 +388,70 @@ fn display_block(out: &mut String, block: &ContentBlock) {
                 out.push_str(&format!("{}: {}\n", t.name, t.description));
             }
         }
-        ContentBlock::Blob { media_type, size, .. } => {
-            out.push_str(&format!("--- attachment ({}, {}) ---\n", media_type, format_byte_size_u64(*size)));
+        BlockKind::Blob { media_type, size, .. } => {
+            out.push_str(&format!("--- attachment ({}, {}) ---\n", media_type, format_byte_size(*size)));
         }
-        ContentBlock::ToolUse { name, input, .. } => {
+        BlockKind::ToolUse { name, input, .. } => {
             out.push_str(&format!("--- tool_use: {} ---\n", name));
             out.push_str(&serde_json::to_string_pretty(input).unwrap_or_default());
             out.push('\n');
         }
-        ContentBlock::ToolResult { tool_use_id, content, is_error, .. } => {
+        BlockKind::ToolResult { tool_use_id, content, is_error, .. } => {
             let label = if *is_error { "tool_error" } else { "tool_result" };
             out.push_str(&format!("--- {} (call {}) ---\n", label, tool_use_id));
             for inner in content {
-                if let ContentBlock::Text { text, .. } = inner {
+                if let BlockKind::Text { text } = &inner.kind {
                     out.push_str(text);
                     out.push('\n');
                 }
             }
         }
-        ContentBlock::Error { message, details } => {
+        BlockKind::Error { message, details } => {
             out.push_str(&format!("--- error ---\n{}\n", message));
             if let Some(d) = details {
                 out.push_str(&format!("details: {}\n", serde_json::to_string_pretty(d).unwrap_or_default()));
             }
         }
-        ContentBlock::Unknown(v) => {
-            out.push_str("--- unknown ---\n");
-            out.push_str(&serde_json::to_string_pretty(v).unwrap_or_default());
-            out.push('\n');
+    }
+    match &block.meta {
+        None => {}
+        Some(serde_json::Value::Object(facets)) => {
+            for (key, value) in facets {
+                out.push_str(&format!("(facet {key}: {})\n", describe_facet(value)));
+            }
+        }
+        Some(other) => {
+            out.push_str(&format!("(meta that is not an object: {})\n", describe_facet_value(other)));
         }
     }
 }
 
-fn format_byte_size(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{}B", bytes)
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1}KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+/// One facet on one line: each field with its value, or with only its size
+/// when the value is long. Ids and model names show in full, while a token
+/// such as a signature shows as its size.
+fn describe_facet(facet: &serde_json::Value) -> String {
+    match facet {
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| format!("{name} {}", describe_facet_value(value)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => describe_facet_value(other),
     }
 }
 
-/// `u64` counterpart of [`format_byte_size`], for blob sizes (which are
-/// carried as `u64` so they survive on platforms with a 32-bit `usize`).
-fn format_byte_size_u64(bytes: u64) -> String {
+fn describe_facet_value(value: &serde_json::Value) -> String {
+    let json = value.to_string();
+    if json.chars().count() <= MAX_SHOWN_FACET_VALUE_CHARS {
+        json
+    } else {
+        format!("<{}>", format_byte_size(json.len() as u64))
+    }
+}
+
+const MAX_SHOWN_FACET_VALUE_CHARS: usize = 160;
+
+fn format_byte_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{}B", bytes)
     } else if bytes < 1024 * 1024 {
@@ -474,8 +467,8 @@ fn format_byte_size_u64(bytes: u64) -> String {
 /// `[attachment audio/mpeg "clip.mp3", 3.2MB]`.
 pub(crate) fn blob_placeholder(media_type: &str, name: Option<&str>, size: u64) -> String {
     match name {
-        Some(name) => format!("[attachment {} \"{}\", {}]", media_type, name, format_byte_size_u64(size)),
-        None => format!("[attachment {}, {}]", media_type, format_byte_size_u64(size)),
+        Some(name) => format!("[attachment {} \"{}\", {}]", media_type, name, format_byte_size(size)),
+        None => format!("[attachment {}, {}]", media_type, format_byte_size(size)),
     }
 }
 
@@ -494,9 +487,9 @@ pub fn complete_tool_pairs<'a>(messages: &'a [Message]) -> HashSet<&'a str> {
 
     for msg in messages {
         for block in &msg.content {
-            match block {
-                ContentBlock::ToolUse { id, .. } => { calls.insert(id.as_str()); }
-                ContentBlock::ToolResult { tool_use_id, .. } => { results.insert(tool_use_id.as_str()); }
+            match &block.kind {
+                BlockKind::ToolUse { id, .. } => { calls.insert(id.as_str()); }
+                BlockKind::ToolResult { tool_use_id, .. } => { results.insert(tool_use_id.as_str()); }
                 _ => {}
             }
         }
@@ -506,7 +499,7 @@ pub fn complete_tool_pairs<'a>(messages: &'a [Message]) -> HashSet<&'a str> {
 }
 
 /// The tool set in force at the end of a message list: the tools of the last
-/// [`ContentBlock::Tools`] block in list order, or none when no message
+/// [`BlockKind::Tools`] block in list order, or none when no message
 /// declares any. Each declaration states the whole set, so this is a lookup,
 /// not an accumulation. Providers send this set to a model that takes tools
 /// only at the head of a request; the agent loop compares it with its
@@ -516,8 +509,8 @@ pub fn declared_tools(messages: &[Message]) -> Vec<crate::tool::ToolSchema> {
         .iter()
         .rev()
         .flat_map(|m| m.content.iter().rev())
-        .find_map(|b| match b {
-            ContentBlock::Tools { tools } => Some(tools.clone()),
+        .find_map(|b| match &b.kind {
+            BlockKind::Tools { tools } => Some(tools.clone()),
             _ => None,
         })
         .unwrap_or_default()
@@ -613,8 +606,9 @@ pub trait Facet: Serialize + DeserializeOwned + Sized {
     const KEY: &'static str;
 }
 
-/// Atoms that carry an optional `meta` payload. Messages, contexts, and
-/// refs all qualify; typed facet access is via `facet::<F>()` / `set_facet`.
+/// Atoms that carry an optional `meta` payload. Messages, content blocks,
+/// contexts, and refs all qualify; typed facet access is via `facet::<F>()`
+/// / `set_facet`.
 ///
 /// The `meta` shape on disk is an open JSON object. Facet extraction
 /// returns `Option<Result<F, _>>`: outer `None` means the facet key
@@ -662,6 +656,11 @@ pub trait HasMeta {
 }
 
 impl HasMeta for Message {
+    fn meta(&self) -> Option<&serde_json::Value> { self.meta.as_ref() }
+    fn meta_mut(&mut self) -> &mut Option<serde_json::Value> { &mut self.meta }
+}
+
+impl HasMeta for ContentBlock {
     fn meta(&self) -> Option<&serde_json::Value> { self.meta.as_ref() }
     fn meta_mut(&mut self) -> &mut Option<serde_json::Value> { &mut self.meta }
 }
@@ -752,53 +751,35 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn content_block_unknown_roundtrip() {
-        let json_data = json!({
-            "type": "future_type",
-            "data": "some data",
-            "nested": {"key": "value"}
-        });
-        let block: ContentBlock = serde_json::from_str(&json_data.to_string()).unwrap();
-        match &block {
-            ContentBlock::Unknown(v) => {
-                assert_eq!(v.get("type").unwrap(), "future_type");
-            }
-            _ => panic!("Expected Unknown variant"),
-        }
-        let round_trip: serde_json::Value = serde_json::from_str(&serde_json::to_string(&block).unwrap()).unwrap();
-        assert_eq!(round_trip, json_data);
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct ProviderFacet {
+        signature: String,
+    }
+
+    impl Facet for ProviderFacet {
+        const KEY: &'static str = "some-api";
     }
 
     #[test]
-    fn thinking_replay_roundtrip() {
-        let json_data = json!({
-            "type": "thinking",
-            "thinking": "let me reason",
-            "replay": { "type": "signature", "value": "abc123" }
-        });
-        let block: ContentBlock = serde_json::from_str(&json_data.to_string()).unwrap();
-        if let ContentBlock::Thinking { thinking, replay, .. } = &block {
-            assert_eq!(thinking, "let me reason");
-            assert!(matches!(replay, Some(ThinkingReplay::Signature(s)) if s == "abc123"));
-        } else {
-            panic!("Expected Thinking variant");
-        }
-    }
+    fn message_lines_from_before_and_after_block_meta() {
+        let line = r#"{"id":"msg_a","role":"assistant","content":[{"type":"text","text":"hi"},{"type":"tool_use","id":"t1","name":"read","input":{"path":"a"}}]}"#;
+        let message: Message = serde_json::from_str(line).unwrap();
+        assert_eq!(serde_json::to_string(&message).unwrap(), line, "a block without meta keeps the form it had before blocks carried meta");
 
-    #[test]
-    fn thinking_encrypted_roundtrip() {
-        let json_data = json!({
-            "type": "thinking",
-            "thinking": "summary only",
-            "replay": { "type": "encrypted", "value": "{\"id\":\"item_abc\"}" }
-        });
-        let block: ContentBlock = serde_json::from_str(&json_data.to_string()).unwrap();
-        if let ContentBlock::Thinking { thinking, replay, .. } = &block {
-            assert_eq!(thinking, "summary only");
-            assert!(matches!(replay, Some(ThinkingReplay::Encrypted(s)) if s.contains("item_abc")));
-        } else {
-            panic!("Expected Thinking variant");
+        let mut block = ContentBlock::thinking("");
+        block.set_facet(&ProviderFacet { signature: "sig".into() }).unwrap();
+        let stored = serde_json::to_string(&block).unwrap();
+        assert_eq!(stored, r#"{"type":"thinking","thinking":"","meta":{"some-api":{"signature":"sig"}}}"#);
+        let loaded: ContentBlock = serde_json::from_str(&stored).unwrap();
+        assert_eq!(loaded.facet::<ProviderFacet>().unwrap().unwrap(), ProviderFacet { signature: "sig".into() });
+
+        let old_shape = json!({"type": "thinking", "thinking": "t", "replay": {"type": "signature", "value": "s"}, "model": "m"});
+        let loaded: ContentBlock = serde_json::from_value(old_shape).unwrap();
+        assert!(matches!(&loaded.kind, BlockKind::Thinking { thinking } if thinking == "t"));
+        assert!(loaded.meta.is_none(), "fields of the old shape load as nothing");
+
+        for unreadable in [json!({"type": "future_type", "data": 1}), json!({"type": "text"}), json!({"type": "text", "text": 42})] {
+            assert!(serde_json::from_value::<ContentBlock>(unreadable.clone()).is_err(), "{unreadable} parsed");
         }
     }
 }

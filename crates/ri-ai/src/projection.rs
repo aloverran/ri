@@ -1,13 +1,13 @@
 //! The pieces of projecting a context onto a provider request that every
 //! provider shares: where the system prompt ends, how a system message reads
-//! when the model takes no system role, and how a foreign thinking block
-//! reads as text.
+//! when the model takes no system role, how a foreign thinking block reads as
+//! text, and how a block's facet is read.
 //!
 //! A provider owns the rest of its projection, because the rest is its wire
 //! format: which role a message takes, which blocks are protocol, which
-//! replay tokens it can send back.
+//! facet fields it can send back.
 
-use ri::{ContentBlock, Message, Role};
+use ri::{BlockKind, ContentBlock, Facet, HasMeta, Message, MessageId, Role};
 
 /// Split a message list into the leading run of `Role::System` messages and
 /// everything after it. The leading run is the request's system prompt; a
@@ -24,8 +24,8 @@ pub fn joined_text(messages: &[Message]) -> String {
     let parts: Vec<&str> = messages
         .iter()
         .flat_map(|m| m.content.iter())
-        .filter_map(|b| match b {
-            ContentBlock::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+        .filter_map(|b| match &b.kind {
+            BlockKind::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -39,7 +39,7 @@ pub fn wrap_in_system_message(text: &str) -> String {
     format!("<system-message>\n{}\n</system-message>", text.trim())
 }
 
-/// How a thinking block reads when its replay token cannot go to this model:
+/// How a thinking block reads when its provider facet cannot go to this model:
 /// the summary as labeled text, or nothing when there is no summary. The
 /// label stops the model from reading the summary as its own prose.
 pub fn thinking_as_text(thinking: &str) -> Option<String> {
@@ -57,6 +57,23 @@ pub fn wire_role(message: &Message) -> Role {
     let carries_result = message
         .content
         .iter()
-        .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+        .any(|b| matches!(b.kind, BlockKind::ToolResult { .. }));
     if carries_result { Role::User } else { message.role }
+}
+
+/// A facet of one block in a context message, read for projection. A facet
+/// that does not parse reads as absent, so the block goes as it would to a
+/// model without that facet. The warning names the message and the block,
+/// because only a bug or an old format writes such a facet.
+pub fn read_facet<F: Facet>(block: &ContentBlock, message: &MessageId, block_index: usize) -> Option<F> {
+    match block.facet::<F>()? {
+        Ok(facet) => Some(facet),
+        Err(e) => {
+            tracing::warn!(
+                "Block [{}] of message [{}] has a [{}] facet that does not parse, so the block goes without it: {}",
+                block_index, message, F::KEY, e
+            );
+            None
+        }
+    }
 }

@@ -3,6 +3,7 @@ pub mod creds;
 pub mod anthropic;
 pub mod gemini;
 pub mod media;
+pub mod json_difference;
 pub mod projection;
 mod gemini_auth;
 pub mod openai_codex;

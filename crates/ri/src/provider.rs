@@ -76,7 +76,7 @@ impl FromStr for ThinkingLevel {
 ///
 /// The system prompt is the leading run of `Role::System` messages in
 /// `messages`, and the tool set is whatever the messages declare through
-/// `ContentBlock::Tools`. Both therefore live in the context a provider
+/// `BlockKind::Tools`. Both therefore live in the context a provider
 /// replays, so a request is a pure function of its messages plus the four
 /// knobs below.
 pub struct RequestOptions {
@@ -129,7 +129,8 @@ pub enum Side {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeviationKind {
-    /// The thinking text was sent as a text block; its replay token was not.
+    /// The thinking text was sent as a text block, without the facet data
+    /// that would let the model read it as thinking.
     ThinkingDemotedToText,
     /// The thinking block did not reach the model.
     ThinkingDropped { reason: DropReason },
@@ -147,6 +148,10 @@ pub enum DeviationKind {
     ToolsHoisted,
     /// A blob the model cannot take was sent as its placeholder text.
     BlobReplacedWithPlaceholder,
+    /// The block went to its own API in ri's rebuilt form, which differed
+    /// from what the API sent when the block was parsed. The provider's
+    /// facet on the block records the difference.
+    BlockChangedByRebuild,
     /// The API served the request with a different model than requested.
     ModelSubstituted { served: String },
 }

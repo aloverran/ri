@@ -5,7 +5,7 @@ pub mod chat;
 pub mod commands;
 pub mod envelope;
 pub mod meta_tools;
-pub mod context;
+pub mod tool_declaration;
 pub mod resources;
 
 use std::collections::HashMap;

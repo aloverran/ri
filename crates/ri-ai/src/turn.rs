@@ -34,11 +34,10 @@ impl Turn {
             provider = provider.id(),
             model = %opts.model.id,
         );
-        let model = opts.model.id.clone();
         let stream = provider.stream(opts).instrument(span.clone()).await?;
         Ok(Self {
             stream,
-            acc: StreamAccumulator::new(model),
+            acc: StreamAccumulator::new(),
             span,
         })
     }

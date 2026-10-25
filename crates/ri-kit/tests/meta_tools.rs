@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use ri::{ContentBlock, ContextId, HasMeta, MessageId, Ref, RefId, Role, Store, Tool, ToolOutput};
+use ri::{BlockKind, ContextId, HasMeta, MessageId, Ref, RefId, Role, Store, Tool, ToolOutput};
 use ri_kit::meta_tools::{AgentStatus, ExecRequest, ExecTarget, MetaExec, Repoint, StoreAccess};
 
 /// A fresh, empty sessions dir for one test.
@@ -171,8 +171,8 @@ impl Fixture {
 fn text(out: &ToolOutput) -> String {
     out.content
         .iter()
-        .filter_map(|b| match b {
-            ContentBlock::Text { text, .. } => Some(text.as_str()),
+        .filter_map(|b| match &b.kind {
+            BlockKind::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect()

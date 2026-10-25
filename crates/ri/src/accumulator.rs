@@ -1,33 +1,26 @@
-//! Accumulates StreamEvents into ContentBlocks.
+//! Accumulates StreamEvents into a finished reply.
 //!
 //! Pure state machine with no I/O. Feed it stream events as they arrive;
 //! call finish() when the stream ends to get the completed content blocks,
 //! the usage, and every deviation the provider reported.
 
-use std::collections::HashMap;
-
-use crate::model::{ContentBlock, Usage};
+use crate::model::{BlockKind, ContentBlock, Usage};
 use crate::provider::Deviation;
 use crate::stream::StreamEvent;
 
-/// In-progress tool call being assembled from streaming deltas.
-struct PendingToolCall {
-    name: String,
-    json_buf: String,
-}
-
-/// Accumulates streaming LLM events into completed content blocks.
+/// Accumulates streaming LLM events into a finished reply.
+///
+/// The provider builds each finished block and sends it in a `BlockEnd`, so
+/// the accumulator collects those in order. A text or thinking block with no
+/// text and no meta holds nothing, so the accumulator leaves it out. It
+/// follows the Start and Delta events only to keep a partial block, for a
+/// stream that ends before the provider finishes the block it was sending.
 ///
 /// Used internally by `ri_ai::Turn`, but also available directly for
 /// custom streaming scenarios that bypass `Turn`.
+#[derive(Default)]
 pub struct StreamAccumulator {
-    /// The id of the model answering. Stamped on every thinking block, so the
-    /// block records its producer and a later request can tell whether the
-    /// replay token is meaningful to the model it goes to.
-    model: String,
-    text_buf: String,
-    thinking_buf: String,
-    tool_calls: HashMap<String, PendingToolCall>,
+    partial_block: Option<PartialBlock>,
     content: Vec<ContentBlock>,
     usage: Option<Usage>,
     deviations: Vec<Deviation>,
@@ -41,108 +34,90 @@ pub struct Reply {
     pub deviations: Vec<Deviation>,
 }
 
+/// The block the deltas are filling, as far as it streamed.
+enum PartialBlock {
+    Text(String),
+    Thinking(String),
+    ToolCall { id: String, name: String, arguments: String },
+}
+
 impl StreamAccumulator {
-    pub fn new(model: impl Into<String>) -> Self {
-        Self {
-            model: model.into(),
-            text_buf: String::new(),
-            thinking_buf: String::new(),
-            tool_calls: HashMap::new(),
-            content: Vec::new(),
-            usage: None,
-            deviations: Vec::new(),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Feed a stream event into the accumulator.
     pub fn feed(&mut self, event: &StreamEvent) {
         match event {
-            StreamEvent::TextStart => { self.text_buf.clear(); }
-            StreamEvent::TextDelta(d) => { self.text_buf.push_str(d); }
-            StreamEvent::TextEnd { sig } => {
-                // Gemini can put a turn's `thoughtSignature` on a text part
-                // with no visible text, so a signed empty block is kept: it
-                // is the only replay token for that turn's reasoning.
-                if !self.text_buf.is_empty() || sig.is_some() {
-                    self.content.push(ContentBlock::Text {
-                        text: std::mem::take(&mut self.text_buf),
-                        sig: sig.clone(),
-                    });
+            StreamEvent::TextStart => self.open_partial_block(PartialBlock::Text(String::new())),
+            StreamEvent::ThinkingStart => self.open_partial_block(PartialBlock::Thinking(String::new())),
+            StreamEvent::ToolCallStart { id, name } => self.open_partial_block(PartialBlock::ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments: String::new(),
+            }),
+            StreamEvent::TextDelta(delta)
+            | StreamEvent::ThinkingDelta(delta)
+            | StreamEvent::ToolCallDelta { json_fragment: delta, .. } => self.append_to_partial_block(delta),
+            StreamEvent::BlockEnd(block) => {
+                self.partial_block = None;
+                let holds_nothing = block.meta.is_none()
+                    && matches!(&block.kind, BlockKind::Text { text } | BlockKind::Thinking { thinking: text } if text.is_empty());
+                if !holds_nothing {
+                    self.content.push(block.clone());
                 }
             }
-            StreamEvent::ThinkingStart => { self.thinking_buf.clear(); }
-            StreamEvent::ThinkingDelta(d) => { self.thinking_buf.push_str(d); }
-            StreamEvent::ThinkingEnd { replay } => {
-                // A thinking block holds two payloads: the readable text and
-                // the replay token. Either alone is enough to keep the block.
-                // An OpenAI reasoning item often arrives with encrypted
-                // content and no summary, and a Claude block with display
-                // omitted arrives with a signature and no text. Dropping
-                // either loses that reasoning on every later turn.
-                if !self.thinking_buf.is_empty() || replay.is_some() {
-                    self.content.push(ContentBlock::Thinking {
-                        thinking: std::mem::take(&mut self.thinking_buf),
-                        replay: replay.clone(),
-                        model: Some(self.model.clone()),
-                    });
-                }
-            }
-            StreamEvent::ToolCallStart { id, name } => {
-                self.tool_calls.insert(id.clone(), PendingToolCall {
-                    name: name.clone(),
-                    json_buf: String::new(),
-                });
-            }
-            StreamEvent::ToolCallDelta { id, json_fragment } => {
-                if let Some(tc) = self.tool_calls.get_mut(id) {
-                    tc.json_buf.push_str(json_fragment);
-                }
-            }
-            StreamEvent::ToolCallEnd { id, sig } => {
-                if let Some(tc) = self.tool_calls.remove(id) {
-                    let input: serde_json::Value = serde_json::from_str(&tc.json_buf)
-                        .unwrap_or_else(|_| serde_json::json!({
-                            "error": "Invalid JSON from model",
-                            "partial": tc.json_buf,
-                        }));
-                    self.content.push(ContentBlock::ToolUse {
-                        id: id.clone(),
-                        name: tc.name,
-                        input,
-                        sig: sig.clone(),
-                    });
-                }
-            }
-            StreamEvent::Deviation(d) => { self.deviations.push(d.clone()); }
-            StreamEvent::Usage(u) => { self.usage = Some(u.clone()); }
+            StreamEvent::Deviation(d) => self.deviations.push(d.clone()),
+            StreamEvent::Usage(u) => self.usage = Some(u.clone()),
             StreamEvent::Error(e) => {
+                self.close_partial_block();
                 self.content.push(ContentBlock::error(e));
             }
             StreamEvent::Done => {}
         }
     }
 
-    /// Consume the accumulator, flushing any incomplete buffers, and return
-    /// the finished reply.
+    /// Consume the accumulator, keeping any block the stream broke inside,
+    /// and return the finished reply.
     pub fn finish(mut self) -> Reply {
-        if !self.text_buf.is_empty() {
-            self.content.push(ContentBlock::text(self.text_buf));
-        }
-        if !self.thinking_buf.is_empty() {
-            self.content.push(ContentBlock::Thinking {
-                thinking: self.thinking_buf,
-                replay: None,
-                model: Some(self.model.clone()),
-            });
-        }
-        for (id, tc) in self.tool_calls {
-            let input = serde_json::from_str(&tc.json_buf)
-                .unwrap_or_else(|_| serde_json::json!({
-                    "error": "Interrupted",
-                    "partial": tc.json_buf,
-                }));
-            self.content.push(ContentBlock::tool_use(id, tc.name, input));
-        }
+        self.close_partial_block();
         Reply { content: self.content, usage: self.usage, deviations: self.deviations }
+    }
+
+    fn open_partial_block(&mut self, block: PartialBlock) {
+        if self.partial_block.is_some() {
+            tracing::error!(
+                "A stream opened a block while another was still open. Providers stream one block at a \
+                 time, so the open block's partial content is lost if the stream breaks."
+            );
+        }
+        self.partial_block = Some(block);
+    }
+
+    fn append_to_partial_block(&mut self, delta: &str) {
+        match &mut self.partial_block {
+            Some(PartialBlock::Text(buf) | PartialBlock::Thinking(buf) | PartialBlock::ToolCall { arguments: buf, .. }) => {
+                buf.push_str(delta);
+            }
+            None => tracing::error!(
+                "A stream delta arrived with no block open, so it is kept only in the provider's finished \
+                 block. Providers open each block with a start event before its deltas."
+            ),
+        }
+    }
+
+    /// Keep what a broken stream left of the block it was sending. Text and
+    /// thinking keep what streamed, with no facets. A tool call becomes an
+    /// error block holding its arguments as far as they streamed: the model
+    /// never finished the call, so it must not run.
+    fn close_partial_block(&mut self) {
+        let block = match self.partial_block.take() {
+            None => return,
+            Some(PartialBlock::Text(text)) if !text.is_empty() => ContentBlock::text(text),
+            Some(PartialBlock::Thinking(thinking)) if !thinking.is_empty() => ContentBlock::thinking(thinking),
+            Some(PartialBlock::Text(_) | PartialBlock::Thinking(_)) => return,
+            Some(PartialBlock::ToolCall { id, name, arguments }) => ContentBlock::error_for_unfinished_tool_call(id, name, arguments),
+        };
+        self.content.push(block);
     }
 }

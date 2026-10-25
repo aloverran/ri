@@ -49,8 +49,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use ri::{
-    ContentBlock, Context, ContextId, HasMeta, Message, MessageId, Ref, RefId, Role, Store,
-    ThinkingLevel, Tool, ToolOutput,
+    BlockKind, ContentBlock, Context, ContextId, HasMeta, Message, MessageId, Ref, RefId, Role,
+    Store, ThinkingLevel, Tool, ToolOutput,
 };
 
 use crate::caps::CapSet;
@@ -1770,12 +1770,12 @@ fn latest_output_preview(messages: &[Message]) -> String {
     };
     let mut text = String::new();
     for block in &msg.content {
-        match block {
-            ContentBlock::Text { text: t, .. } => {
+        match &block.kind {
+            BlockKind::Text { text: t } => {
                 if !text.is_empty() { text.push(' '); }
                 text.push_str(t);
             }
-            ContentBlock::Error { message, .. } => {
+            BlockKind::Error { message, .. } => {
                 return format!("error: {}", truncate(message, 280));
             }
             _ => {}

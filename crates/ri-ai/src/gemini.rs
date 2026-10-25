@@ -10,16 +10,18 @@
 use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use futures::StreamExt;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
 use ri::{
-    ApiError, AuthMethod, BlobHash, ContentBlock, Deviation, DeviationKind, DropReason, EventStream,
-    LlmProvider, Message, Model, ModelCost, RequestOptions, Role, Side, StreamEvent, ThinkingLevel,
-    Usage,
+    ApiError, AuthMethod, BlobHash, BlockKind, ContentBlock, Deviation, DeviationKind, DropReason,
+    EventStream, Facet, HasMeta, LlmProvider, Message, Model, ModelCost, RequestOptions, Role, Side,
+    StreamEvent, ThinkingLevel, Usage,
 };
 use crate::sse::{self, SseEvent, SseInterpreter};
 use crate::gemini_auth;
+use crate::json_difference::find_json_difference;
 use crate::media;
 use crate::projection;
 
@@ -312,7 +314,7 @@ impl LlmProvider for GeminiProvider {
         let made_before_sending = futures::stream::iter(
             deviations.into_iter().map(|d| Ok(StreamEvent::Deviation(d))),
         );
-        Ok(Box::pin(made_before_sending.chain(sse::drive_sse_stream(bytes, GeminiState::new()))))
+        Ok(Box::pin(made_before_sending.chain(sse::drive_sse_stream(bytes, GeminiState::new(&opts.model.id)))))
     }
 }
 
@@ -741,38 +743,43 @@ fn build_contents(
     let requires_signature = !is_gemini2(model_id);
     let leading_system = projection::split_leading_system(messages).0.len();
 
-    // The set of tool calls we replay as native Gemini protocol (functionCall +
+    // Each block's Gemini facet, read once for both passes below.
+    let facets: Vec<Vec<Option<GeminiBlockFacet>>> = messages.iter()
+        .map(|m| m.content.iter().enumerate()
+            .map(|(block_index, block)| projection::read_facet::<GeminiBlockFacet>(block, &m.id, block_index))
+            .collect())
+        .collect();
+
+    // The set of tool calls sent as native Gemini protocol (functionCall +
     // functionResponse). A pair qualifies only when both halves are present and,
     // on a model that validates `thoughtSignature`, the first such call in its
-    // message carries a valid one. A call produced by another model never has a
+    // message carries one. A call produced by another model never has a
     // Gemini signature, so its message -- and the results -- fall to the read-only
-    // text path; Gemini 2.5 imposes no signature requirement and keeps replaying
+    // text path; Gemini 2.5 imposes no signature requirement and keeps receiving
     // its own calls natively.
     // One set governs both the call and the result so they never disagree --
     // otherwise the model is handed a functionResponse for a call it never sees.
     let complete = ri::complete_tool_pairs(messages);
     let complete = &complete;
-    let native: HashSet<&str> = messages.iter()
-        .flat_map(|m| {
-            let mut calls_with_results = m.content.iter()
-                .filter_map(move |b| match b {
-                    ContentBlock::ToolUse { id, sig, .. } if complete.contains(id.as_str()) =>
-                        Some((id.as_str(), sig.as_deref())),
+    let native: HashSet<&str> = messages.iter().zip(&facets)
+        .flat_map(|(m, message_facets)| {
+            let mut calls_with_results = m.content.iter().zip(message_facets)
+                .filter_map(move |(b, facet)| match &b.kind {
+                    BlockKind::ToolUse { id, .. } if complete.contains(id.as_str()) => Some((id.as_str(), facet)),
                     _ => None,
                 })
                 .peekable();
             let first_is_signed = calls_with_results.peek()
-                .and_then(|(_, sig)| *sig)
-                .is_some_and(is_valid_signature);
-            let replays_natively = !requires_signature || first_is_signed;
-            calls_with_results.filter(move |_| replays_natively).map(|(id, _)| id)
+                .is_some_and(|(_, facet)| facet.as_ref().is_some_and(|f| f.thought_signature.is_some()));
+            let goes_natively = !requires_signature || first_is_signed;
+            calls_with_results.filter(move |_| goes_natively).map(|(id, _)| id)
         })
         .collect();
 
     let mut tool_names: HashMap<String, String> = HashMap::new();
     for msg in messages {
         for block in &msg.content {
-            if let ContentBlock::ToolUse { id, name, .. } = block {
+            if let BlockKind::ToolUse { id, name, .. } = &block.kind {
                 tool_names.insert(id.clone(), name.clone());
             }
         }
@@ -783,7 +790,7 @@ fn build_contents(
     // point the context declared it.
     let later_declarations = messages.iter()
         .flat_map(|m| m.content.iter().enumerate().map(move |(b, c)| (m, b, c)))
-        .filter(|(_, _, c)| matches!(c, ContentBlock::Tools { .. }))
+        .filter(|(_, _, c)| matches!(c.kind, BlockKind::Tools { .. }))
         .skip(1);
     for (msg, b, _) in later_declarations {
         deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolsHoisted });
@@ -791,7 +798,7 @@ fn build_contents(
 
     let mut contents: Vec<Value> = Vec::new();
 
-    for (index, msg) in messages.iter().enumerate() {
+    for (index, (msg, message_facets)) in messages.iter().zip(&facets).enumerate() {
         // The leading run is `systemInstruction`, built by the caller.
         if index < leading_system { continue; }
 
@@ -806,16 +813,16 @@ fn build_contents(
 
         let filtered: Vec<(usize, &ContentBlock)> = msg.content.iter()
             .enumerate()
-            .filter(|(_, c)| !matches!(c, ContentBlock::Error { .. }))
+            .filter(|(_, c)| !matches!(c.kind, BlockKind::Error { .. }))
             .collect();
 
         if filtered.is_empty() { continue; }
 
-        let has_tool_results = filtered.iter().any(|(_, c)| matches!(c, ContentBlock::ToolResult { .. }));
+        let has_tool_results = filtered.iter().any(|(_, c)| matches!(c.kind, BlockKind::ToolResult { .. }));
 
         if has_tool_results {
             // A tool-result message becomes one user Content. Each result is a
-            // native functionResponse when its call is being replayed natively,
+            // native functionResponse when its call is sent natively,
             // otherwise read-only text -- emitting a functionResponse whose
             // functionCall was demoted hands the model a result for a call it never
             // made. Media carried inside a result is hoisted to sibling parts either
@@ -823,7 +830,7 @@ fn build_contents(
             let mut parts: Vec<Value> = Vec::new();
             let mut hoisted: Vec<Value> = Vec::new();
             for &(b, c) in &filtered {
-                if let ContentBlock::ToolResult { tool_use_id, content, is_error, .. } = c {
+                if let BlockKind::ToolResult { tool_use_id, content, is_error, .. } = &c.kind {
                     if native.contains(tool_use_id.as_str()) {
                         let tool_name = tool_names.get(tool_use_id.as_str())
                             .cloned()
@@ -853,7 +860,7 @@ fn build_contents(
                     }
                     // Hoist any injectable inner blob to a sibling media part.
                     for inner in content {
-                        if let ContentBlock::Blob { hash, .. } = inner {
+                        if let BlockKind::Blob { hash, .. } = &inner.kind {
                             match resolved.get(hash) {
                                 Some(media::Resolved::Inline { media_type, b64 }) => {
                                     hoisted.push(json!({ "inlineData": { "mimeType": media_type, "data": b64 } }));
@@ -882,7 +889,7 @@ fn build_contents(
         };
 
         // Blocks that keep this message's role accumulate in `parts`. Anything
-        // that can't be replayed as this model's own protocol -- a foreign tool
+        // that can't go as this model's own protocol -- a foreign tool
         // call, or thinking from another model -- accumulates in `demoted_parts`
         // and is emitted as a trailing user Content (after this message's prose;
         // any intra-message interleaving is flattened), so the model reads it as
@@ -893,7 +900,7 @@ fn build_contents(
         //
         // A `thoughtSignature` is bound to the part it arrived on. Gemini puts a
         // turn's signature on its first functionCall or on its final text part,
-        // never on the thought summary, and the server rehydrates the turn's
+        // never on the thought summary, and the server restores the turn's
         // reasoning from that signature alone. A `thought: true` part without a
         // signature is billed and not read (verified live 2026-10-13 on
         // gemini-4-argon). So this model's own summaries do not go back: the
@@ -904,48 +911,47 @@ fn build_contents(
         let mut demoted_parts: Vec<Value> = Vec::new();
         let mut unsent_thinking_blocks: Vec<usize> = Vec::new();
         for (b, block) in filtered {
-            match block {
-                ContentBlock::Text { text, sig } => {
-                    // A signed empty part is Gemini's own shape for a turn
-                    // whose visible text ended before its signature arrived.
-                    let token = sig.as_deref().filter(|s| is_assistant_message && is_valid_signature(s));
-                    if text.trim().is_empty() && token.is_none() { continue; }
-                    let mut part = json!({ "text": text });
-                    if let Some(s) = token {
-                        part["thoughtSignature"] = json!(s);
-                    }
-                    parts.push(part);
+            let facet = message_facets[b].as_ref();
+            match &block.kind {
+                BlockKind::Text { text } => {
+                    // A signature goes back only in the model's own turn. A
+                    // signed empty part is Gemini's own shape for a turn whose
+                    // visible text ended before its signature arrived.
+                    let facet = facet.filter(|_| is_assistant_message);
+                    let signed = facet.is_some_and(|f| f.thought_signature.is_some());
+                    if text.trim().is_empty() && !signed { continue; }
+                    parts.extend(build_part_for_request(block, facet, msg, b, deviations));
                 }
-                ContentBlock::Thinking { thinking, replay, model } => {
-                    // Only this model's own token goes back: a signature from
-                    // another Gemini model is accepted but rehydrates nothing,
-                    // and a Claude or OpenAI replay is never a Gemini token.
-                    let produced_by_this_model = is_assistant_message && model.as_deref() == Some(model_id);
-                    let token = match replay {
-                        Some(ri::ThinkingReplay::Signature(s)) if produced_by_this_model && is_valid_signature(s) => Some(s),
-                        _ => None,
-                    };
-                    if let Some(s) = token {
-                        parts.push(json!({ "text": thinking, "thought": true, "thoughtSignature": s }));
-                    } else if produced_by_this_model {
-                        unsent_thinking_blocks.push(b);
-                    } else {
-                        match projection::thinking_as_text(thinking) {
+                BlockKind::Thinking { thinking } => {
+                    // Only this model's own signature goes back: a signature
+                    // from another Gemini model is accepted but restores
+                    // nothing, and another provider's thinking has no Gemini
+                    // facet.
+                    match facet.filter(|f| is_assistant_message && f.model == model_id) {
+                        Some(own) if own.thought_signature.is_some() => {
+                            parts.extend(build_part_for_request(block, Some(own), msg, b, deviations));
+                        }
+                        Some(_) => unsent_thinking_blocks.push(b),
+                        None => match projection::thinking_as_text(thinking) {
                             Some(t) => {
                                 deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText });
                                 demoted_parts.push(json!({ "text": t }));
                             }
                             None => deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent } }),
-                        }
+                        },
                     }
                 }
-                ContentBlock::ToolUse { id, name, input, sig, .. } => {
+                BlockKind::ToolUse { id, .. } => {
                     if native.contains(id.as_str()) {
-                        let mut part = json!({ "functionCall": { "name": name, "args": input } });
-                        if let Some(s) = sig.as_deref().filter(|s| is_valid_signature(s)) {
-                            part["thoughtSignature"] = json!(s);
+                        if let Some(mut part) = build_part_for_request(block, facet, msg, b, deviations) {
+                            // ri sends no `functionResponse.id`, so the call goes
+                            // without its id too, and Gemini pairs the two by
+                            // order, which it accepts.
+                            if let Some(call) = part.get_mut("functionCall").and_then(Value::as_object_mut) {
+                                call.remove("id");
+                            }
+                            parts.push(part);
                         }
-                        parts.push(part);
                     } else {
                         deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolCallDemotedToText });
                         if let Some(t) = block.tool_as_text() {
@@ -953,8 +959,8 @@ fn build_contents(
                         }
                     }
                 }
-                ContentBlock::ToolResult { .. } => {}
-                ContentBlock::Blob { hash, .. } => {
+                BlockKind::ToolResult { .. } => {}
+                BlockKind::Blob { hash, .. } => {
                     parts.push(match resolved.get(hash) {
                         Some(media::Resolved::Inline { media_type, b64 }) => {
                             json!({ "inlineData": { "mimeType": media_type, "data": b64 } })
@@ -972,9 +978,8 @@ fn build_contents(
                         }
                     });
                 }
-                ContentBlock::Error { .. } => {}
-                ContentBlock::Tools { .. } => {}
-                ContentBlock::Unknown(_) => {}
+                BlockKind::Error { .. } => {}
+                BlockKind::Tools { .. } => {}
             }
         }
 
@@ -1005,6 +1010,23 @@ fn push_parts(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
         }
     }
     contents.push(json!({ "role": role, "parts": parts }));
+}
+
+/// The block as the Gemini part it was. A block whose facet records a
+/// rebuild difference is reported, because the form sent is ri's rebuild and
+/// not what the API sent.
+fn build_part_for_request(
+    block: &ContentBlock,
+    facet: Option<&GeminiBlockFacet>,
+    msg: &Message,
+    block_index: usize,
+    deviations: &mut Vec<Deviation>,
+) -> Option<Value> {
+    let part = build_part(&block.kind, facet)?;
+    if facet.is_some_and(|f| f.rebuild_difference.is_some()) {
+        deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::BlockChangedByRebuild });
+    }
+    Some(part)
 }
 
 fn is_gemini2(model_id: &str) -> bool {
@@ -1043,30 +1065,142 @@ fn build_thinking_config(level: ThinkingLevel, model: &Model) -> Option<Value> {
     Some(json!({ "includeThoughts": true, "thinkingLevel": thinking_level }))
 }
 
-fn is_valid_signature(sig: &str) -> bool {
-    if sig.is_empty() || sig.len() % 4 != 0 { return false; }
-    sig.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+/// What a Gemini part holds beyond ri's canonical kind: the fields the API
+/// needs back on a later turn, and the model that wrote the part. Every
+/// thinking block parsed from a finished part carries one, because projection
+/// keeps a model's own summaries home and sends every other model's as text.
+/// A text or call block carries one when its part was signed, when ri
+/// generated the call's id, or when its rebuild differed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct GeminiBlockFacet {
+    /// The model that served the reply, as the response's `modelVersion`
+    /// names it, or the requested model when no response chunk names one.
+    model: String,
+    /// The part's `thoughtSignature`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thought_signature: Option<String>,
+    /// The API sent the call without an id, so ri generated the block's id,
+    /// which the rebuilt part leaves out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    id_generated_by_ri: bool,
+    /// How ri's rebuild of the part differed from what the API sent, one
+    /// difference per line. Each request that sends the rebuild reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebuild_difference: Option<String>,
+}
+
+impl Facet for GeminiBlockFacet {
+    const KEY: &'static str = "gemini-generate-content";
+}
+
+/// Read one finished Gemini part into ri's kind and the Gemini facet, or
+/// `None` for a part ri does not read. A text part is a run of streamed
+/// chunks merged into one. `call_number` counts the reply's function calls
+/// from 1; a call the API sent without an id, or with an empty one, gets the
+/// id `{name}_{call_number}`.
+///
+/// Code execution reads as fenced text, which its rebuild cannot match, so
+/// the rebuild check reports each such part.
+fn parse_part(part: &Value, served_model: &str, call_number: u64) -> Option<(BlockKind, Option<GeminiBlockFacet>)> {
+    let facet = GeminiBlockFacet {
+        model: served_model.to_string(),
+        thought_signature: part["thoughtSignature"].as_str().map(String::from),
+        id_generated_by_ri: false,
+        rebuild_difference: None,
+    };
+    let signed = facet.thought_signature.is_some();
+    if let Some(text) = part["text"].as_str() {
+        if part["thought"].as_bool() == Some(true) {
+            return Some((BlockKind::Thinking { thinking: text.to_string() }, Some(facet)));
+        }
+        return Some((BlockKind::Text { text: text.to_string() }, signed.then_some(facet)));
+    }
+    if let Some(call) = part.get("functionCall") {
+        let name = call["name"].as_str().unwrap_or("").to_string();
+        let (id, id_generated_by_ri) = match call["id"].as_str().filter(|id| !id.is_empty()) {
+            Some(id) => (id.to_string(), false),
+            None => (format!("{name}_{call_number}"), true),
+        };
+        let facet = Some(GeminiBlockFacet { id_generated_by_ri, ..facet })
+            .filter(|f| f.thought_signature.is_some() || f.id_generated_by_ri);
+        return Some((BlockKind::ToolUse { id, name, input: call["args"].clone() }, facet));
+    }
+    if let Some(code) = part.get("executableCode") {
+        let language = code["language"].as_str().unwrap_or_default().to_lowercase();
+        let text = format_fenced_code_block(&language, code["code"].as_str().unwrap_or_default());
+        return Some((BlockKind::Text { text }, signed.then_some(facet)));
+    }
+    if let Some(result) = part.get("codeExecutionResult") {
+        let output = format_fenced_code_block("text", result["output"].as_str().unwrap_or_default());
+        let text = match result["outcome"].as_str().unwrap_or_default() {
+            "OUTCOME_OK" => output,
+            outcome => format!("Code execution ended with outcome [{outcome}]\n{output}"),
+        };
+        return Some((BlockKind::Text { text }, signed.then_some(facet)));
+    }
+    None
+}
+
+/// The Gemini part for a block of a kind the API sends, built from the kind
+/// and the Gemini facet, or `None` for a kind the API never sends.
+/// Projection builds what it sends from this form, and the rebuild check
+/// compares it with what the API sent, so the two cannot drift apart.
+fn build_part(kind: &BlockKind, facet: Option<&GeminiBlockFacet>) -> Option<Value> {
+    let mut part = match kind {
+        BlockKind::Text { text } => json!({ "text": text }),
+        BlockKind::Thinking { thinking } => json!({ "text": thinking, "thought": true }),
+        BlockKind::ToolUse { id, name, input } => {
+            let mut call = json!({ "name": name, "args": input });
+            if !facet.is_some_and(|f| f.id_generated_by_ri) {
+                call["id"] = json!(id);
+            }
+            json!({ "functionCall": call })
+        }
+        BlockKind::Tools { .. } | BlockKind::Blob { .. } | BlockKind::ToolResult { .. } | BlockKind::Error { .. } => return None,
+    };
+    if let Some(signature) = facet.and_then(|f| f.thought_signature.as_ref()) {
+        part["thoughtSignature"] = json!(signature);
+    }
+    Some(part)
+}
+
+fn format_fenced_code_block(language: &str, body: &str) -> String {
+    let longest_run = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    format!("{fence}{language}\n{}\n{fence}", body.strip_suffix('\n').unwrap_or(body))
 }
 
 // -- SSE interpretation --
 
-#[derive(Debug)]
-enum GeminiBlock {
-    Text { sig: Option<String> },
-    Thinking { sig: Option<String> },
-    ToolCall { id: String, sig: Option<String> },
-}
-
 struct GeminiState {
-    current_block: Option<GeminiBlock>,
-    tool_call_counter: u64,
+    /// The run of text parts the API is still sending, merged into one part:
+    /// thought summaries or visible text, never both.
+    text_run: Option<Map<String, Value>>,
+    requested_model: String,
+    /// The model serving the reply, once a response chunk names it.
+    served_model: Option<String>,
+    /// How many function calls the reply has made so far.
+    function_call_count: u64,
     usage: Usage,
     done: bool,
 }
 
 impl GeminiState {
-    fn new() -> Self {
-        Self { current_block: None, tool_call_counter: 0, usage: Usage::default(), done: false }
+    fn new(requested_model: &str) -> Self {
+        Self {
+            text_run: None,
+            requested_model: requested_model.to_string(),
+            served_model: None,
+            function_call_count: 0,
+            usage: Usage::default(),
+            done: false,
+        }
+    }
+
+    /// The model the reply's blocks record: the served model, or the
+    /// requested model until a chunk names one.
+    fn served_or_requested_model(&self) -> &str {
+        self.served_model.as_deref().unwrap_or(&self.requested_model)
     }
 
     fn emit_usage(&self, out: &mut Vec<Result<StreamEvent, ApiError>>) {
@@ -1081,7 +1215,7 @@ impl GeminiState {
 
         if sse.data.is_empty() { return out; }
         if sse.data == "[DONE]" {
-            self.finish_block(&mut out);
+            self.finish_text_run(&mut out);
             self.emit_usage(&mut out);
             out.push(Ok(StreamEvent::Done));
             self.done = true;
@@ -1091,7 +1225,7 @@ impl GeminiState {
         let chunk: Value = match serde_json::from_str(&sse.data) {
             Ok(v) => v,
             Err(e) => {
-                tracing::error!("Failed to parse Gemini SSE payload: {}", e);
+                tracing::warn!("Gemini sent a stream event that is not JSON, so ri skips it: {}", e);
                 return out;
             }
         };
@@ -1099,16 +1233,18 @@ impl GeminiState {
         let response = chunk.get("response").unwrap_or(&chunk);
 
         if let Some(error) = chunk.get("error").or_else(|| response.get("error")) {
-            // Flush any in-progress block, then surface this as a classified
-            // error so a retryable rate-limit/overload here rides out through
-            // the same policy as an HTTP error rather than ending the turn.
-            self.finish_block(&mut out);
+            // Surface this as a classified error so a retryable
+            // rate-limit/overload here rides out through the same policy as an
+            // HTTP error rather than ending the turn. An open run of text is
+            // unfinished, so the accumulator keeps it as a partial block.
             let code = error.get("code").and_then(|c| c.as_u64()).unwrap_or(0) as u16;
             let body = serde_json::json!({ "error": error }).to_string();
             out.push(Err(classify_error(code, &body, None)));
             self.done = true;
             return out;
         }
+
+        self.record_served_model(response);
 
         let candidate = match response.get("candidates").and_then(|c| c.get(0)) {
             Some(c) => c,
@@ -1136,7 +1272,13 @@ impl GeminiState {
         }
 
         if let Some(reason) = candidate.get("finishReason").and_then(|r| r.as_str()) {
-            self.finish_block(&mut out);
+            self.finish_text_run(&mut out);
+            if self.served_model.is_none() {
+                tracing::warn!(
+                    "Gemini named no model in its reply, so the reply's blocks record the requested model [{}]",
+                    self.requested_model
+                );
+            }
             self.emit_usage(&mut out);
             self.done = true;
             match reason {
@@ -1158,102 +1300,154 @@ impl GeminiState {
         out
     }
 
+    /// Record the model a response chunk names. Every chunk names the same
+    /// one, so a model other than the requested one is reported once.
+    fn record_served_model(&mut self, response: &Value) {
+        let Some(served) = response["modelVersion"].as_str() else { return };
+        if self.served_model.as_deref() == Some(served) { return; }
+        if served != self.requested_model {
+            tracing::warn!(
+                "Gemini served the reply with model [{}] although ri requested [{}]. The reply's blocks record [{}], \
+                 so a later request to [{}] reads the reply's thought summaries as another model's.",
+                served, self.requested_model, served, self.requested_model
+            );
+        }
+        self.served_model = Some(served.to_string());
+    }
+
     fn process_part(&mut self, part: &Value, out: &mut Vec<Result<StreamEvent, ApiError>>) {
-        let thought_sig: Option<String> = part.get("thoughtSignature")
-            .and_then(|s| s.as_str())
-            .map(|s| s.to_string());
-
-        if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-            let is_thinking = part.get("thought").and_then(|t| t.as_bool()).unwrap_or(false);
-
-            if is_thinking {
-                if !matches!(&self.current_block, Some(GeminiBlock::Thinking { .. })) {
-                    self.finish_block(out);
-                    self.current_block = Some(GeminiBlock::Thinking { sig: None });
-                    out.push(Ok(StreamEvent::ThinkingStart));
-                }
-                if let Some(GeminiBlock::Thinking { sig }) = &mut self.current_block {
-                    if thought_sig.is_some() { *sig = thought_sig.clone(); }
-                }
-                out.push(Ok(StreamEvent::ThinkingDelta(text.to_string())));
-            } else {
-                if !matches!(&self.current_block, Some(GeminiBlock::Text { .. })) {
-                    self.finish_block(out);
-                    self.current_block = Some(GeminiBlock::Text { sig: None });
-                    out.push(Ok(StreamEvent::TextStart));
-                }
-                if let Some(GeminiBlock::Text { sig }) = &mut self.current_block {
-                    if thought_sig.is_some() { *sig = thought_sig.clone(); }
-                }
-                out.push(Ok(StreamEvent::TextDelta(text.to_string())));
+        let mut part = part.clone();
+        normalize_part(&mut part);
+        let Some(fields) = part.as_object() else {
+            tracing::warn!("Gemini sent a part that is not an object, which ri leaves out of the reply: {}", part);
+            return;
+        };
+        if let Some(text) = fields.get("text").and_then(Value::as_str) {
+            self.continue_text_run(&part, fields, text, out);
+            return;
+        }
+        self.finish_text_run(out);
+        if fields.contains_key("functionCall") {
+            self.function_call_count += 1;
+        }
+        let Some(block) = self.finish_part(&part) else {
+            tracing::warn!("Gemini sent a [{}] part, which ri does not read, so ri leaves it out of the reply", part_type(&part));
+            return;
+        };
+        // A part other than text arrives whole, so its live events and its
+        // finished block go out together.
+        match &block.kind {
+            BlockKind::ToolUse { id, name, input } => {
+                out.push(Ok(StreamEvent::ToolCallStart { id: id.clone(), name: name.clone() }));
+                out.push(Ok(StreamEvent::ToolCallDelta { id: id.clone(), json_fragment: input.to_string() }));
             }
+            BlockKind::Text { text } => {
+                out.push(Ok(StreamEvent::TextStart));
+                out.push(Ok(StreamEvent::TextDelta(text.clone())));
+            }
+            _ => {}
         }
+        out.push(Ok(StreamEvent::BlockEnd(block)));
+    }
 
-        if let Some(fc) = part.get("functionCall") {
-            self.finish_block(out);
-
-            let name = fc.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-            let args = fc.get("args").cloned().unwrap_or(json!({}));
-
-            self.tool_call_counter += 1;
-            let tool_call_id = fc.get("id")
-                .and_then(|i| i.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("{}_{}", name, self.tool_call_counter));
-
-            self.current_block = Some(GeminiBlock::ToolCall {
-                id: tool_call_id.clone(),
-                sig: thought_sig.clone(),
-            });
-
-            out.push(Ok(StreamEvent::ToolCallStart { id: tool_call_id.clone(), name }));
-
-            let args_json = serde_json::to_string(&args).unwrap_or_default();
-            out.push(Ok(StreamEvent::ToolCallDelta { id: tool_call_id, json_fragment: args_json }));
-
-            self.finish_block(out);
+    /// Add a text part to the run of text the API is still sending. A part of
+    /// the other kind first finishes the run, and a signed part finishes the
+    /// run after itself, because its signature belongs to the text up to the
+    /// part it arrived on. An empty part with nothing else on it adds nothing,
+    /// so it neither opens a run nor finishes one.
+    fn continue_text_run(&mut self, part: &Value, fields: &Map<String, Value>, text: &str, out: &mut Vec<Result<StreamEvent, ApiError>>) {
+        if text.is_empty() && fields.keys().all(|k| k == "text" || k == "thought") {
+            return;
         }
-
-        if let Some(executable_code) = part.get("executableCode") {
-            let language = executable_code["language"].as_str().unwrap_or_default().to_lowercase();
-            let source = executable_code["code"].as_str().unwrap_or_default();
-            self.emit_text_block(format_fenced_code_block(&language, source), thought_sig.clone(), out);
+        let is_thought = fields.get("thought").and_then(Value::as_bool) == Some(true);
+        if self.text_run.as_ref().is_some_and(|run| (run.get("thought").and_then(Value::as_bool) == Some(true)) != is_thought) {
+            self.finish_text_run(out);
         }
-
-        if let Some(execution_result) = part.get("codeExecutionResult") {
-            let output = format_fenced_code_block("text", execution_result["output"].as_str().unwrap_or_default());
-            let text = match execution_result["outcome"].as_str().unwrap_or_default() {
-                "OUTCOME_OK" => output,
-                outcome => format!("Code execution ended with outcome [{outcome}]\n{output}"),
-            };
-            self.emit_text_block(text, thought_sig, out);
+        if self.text_run.is_none() {
+            out.push(Ok(if is_thought { StreamEvent::ThinkingStart } else { StreamEvent::TextStart }));
+        }
+        let run = self.text_run.get_or_insert_with(Map::new);
+        let mut merged_text = match run.remove("text") {
+            Some(Value::String(s)) => s,
+            _ => String::new(),
+        };
+        merged_text.push_str(text);
+        for (key, value) in fields {
+            run.insert(key.clone(), value.clone());
+        }
+        run.insert("text".into(), Value::String(merged_text));
+        if !text.is_empty() {
+            out.push(Ok(if is_thought { StreamEvent::ThinkingDelta(text.to_string()) } else { StreamEvent::TextDelta(text.to_string()) }));
+        }
+        if part["thoughtSignature"].is_string() {
+            self.finish_text_run(out);
         }
     }
 
-    fn emit_text_block(&mut self, text: String, sig: Option<String>, out: &mut Vec<Result<StreamEvent, ApiError>>) {
-        self.finish_block(out);
-        out.push(Ok(StreamEvent::TextStart));
-        out.push(Ok(StreamEvent::TextDelta(text)));
-        out.push(Ok(StreamEvent::TextEnd { sig }));
+    /// Finish the run of text, if one is open, and emit its block.
+    fn finish_text_run(&mut self, out: &mut Vec<Result<StreamEvent, ApiError>>) {
+        let Some(run) = self.text_run.take() else { return };
+        if let Some(block) = self.finish_part(&Value::Object(run)) {
+            out.push(Ok(StreamEvent::BlockEnd(block)));
+        }
     }
 
-    fn finish_block(&mut self, out: &mut Vec<Result<StreamEvent, ApiError>>) {
-        if let Some(block) = self.current_block.take() {
-            match block {
-                GeminiBlock::Text { sig } => out.push(Ok(StreamEvent::TextEnd { sig })),
-                GeminiBlock::Thinking { sig } => out.push(Ok(StreamEvent::ThinkingEnd {
-                    replay: sig.map(ri::ThinkingReplay::Signature),
-                })),
-                GeminiBlock::ToolCall { id, sig } => out.push(Ok(StreamEvent::ToolCallEnd { id, sig })),
+    /// Turn a part the API has finished sending into ri's block, and check
+    /// that the block rebuilds into what the API sent. A difference is logged
+    /// and recorded in the facet. `None` for a part ri does not read.
+    fn finish_part(&self, part: &Value) -> Option<ContentBlock> {
+        let (kind, mut facet) = parse_part(part, self.served_or_requested_model(), self.function_call_count)?;
+        let rebuilt_part = build_part(&kind, facet.as_ref()).unwrap_or(Value::Null);
+        if let Some(difference) = find_json_difference(part, &rebuilt_part) {
+            tracing::warn!(
+                "Gemini sent a [{}] part that ri does not rebuild exactly, so later requests send ri's form. \
+                 Each line compares what Gemini sent (expected) with ri's form (found):\n{}",
+                part_type(part), difference
+            );
+            facet
+                .get_or_insert_with(|| GeminiBlockFacet {
+                    model: self.served_or_requested_model().to_string(),
+                    thought_signature: None,
+                    id_generated_by_ri: false,
+                    rebuild_difference: None,
+                })
+                .rebuild_difference = Some(difference);
+        }
+        let mut block = ContentBlock::from(kind);
+        if let Some(facet) = facet {
+            if let Err(e) = block.set_facet(&facet) {
+                tracing::error!("ri could not store the Gemini facet of a [{}] part: {}", part_type(part), e);
             }
         }
+        Some(block)
     }
 }
 
-fn format_fenced_code_block(language: &str, body: &str) -> String {
-    let longest_run = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    let fence = "`".repeat(longest_run.max(2) + 1);
-    format!("{fence}{language}\n{}\n{fence}", body.strip_suffix('\n').unwrap_or(body))
+/// Bring a part the API sent to the form ri rebuilds, where the two differ
+/// only in how they write the same thing: `thought: false` and an empty
+/// `thoughtSignature` are the defaults, and a call without `args` has empty
+/// arguments. Every part is normalized as it arrives, so a run of text merges
+/// normalized parts.
+fn normalize_part(part: &mut Value) {
+    let Some(fields) = part.as_object_mut() else { return };
+    if fields.get("thought") == Some(&Value::Bool(false)) {
+        fields.remove("thought");
+    }
+    if fields.get("thoughtSignature") == Some(&Value::String(String::new())) {
+        fields.remove("thoughtSignature");
+    }
+    if let Some(call) = fields.get_mut("functionCall").and_then(Value::as_object_mut) {
+        call.entry("args").or_insert_with(|| json!({}));
+    }
+}
+
+/// The fields of a part other than its signature, which name its type in a
+/// warning.
+fn part_type(part: &Value) -> String {
+    match part.as_object() {
+        Some(fields) => fields.keys().filter(|k| *k != "thoughtSignature").cloned().collect::<Vec<_>>().join(", "),
+        None => part.to_string(),
+    }
 }
 
 impl SseInterpreter for GeminiState {
@@ -1286,9 +1480,10 @@ const BRIDGE_PROMPT: &str = include_str!("prompts/antigravity_bridge.md");
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use ri::{ThinkingReplay, ToolSchema};
+    use ri::ToolSchema;
 
     const TARGET: &str = "gemini-3-flash-preview";
+    const PRODUCER: &str = "gemini-4-argon";
 
     fn schema(name: &str) -> ToolSchema {
         ToolSchema {
@@ -1298,19 +1493,25 @@ mod tests {
         }
     }
 
-    fn thought(text: &str, model: &str) -> ContentBlock {
-        ContentBlock::Thinking {
-            thinking: text.into(),
-            replay: Some(ThinkingReplay::Signature("c2ln".into())),
-            model: Some(model.into()),
-        }
+    fn attach_gemini_facet(mut block: ContentBlock, model: &str, thought_signature: Option<&str>) -> ContentBlock {
+        block.set_facet(&GeminiBlockFacet {
+            model: model.into(),
+            thought_signature: thought_signature.map(String::from),
+            id_generated_by_ri: false,
+            rebuild_difference: None,
+        }).unwrap();
+        block
     }
 
-    fn options(messages: Vec<Message>) -> RequestOptions {
+    fn facet(block: &ContentBlock) -> Option<GeminiBlockFacet> {
+        block.facet::<GeminiBlockFacet>().map(Result::unwrap)
+    }
+
+    fn options(model_id: &str, messages: Vec<Message>) -> RequestOptions {
         let model = GeminiProvider::new(GeminiVariant::ApiKey)
             .models()
             .into_iter()
-            .find(|m| m.id == TARGET)
+            .find(|m| m.id == model_id)
             .unwrap();
         let dir = std::env::temp_dir().join("ri-gemini-projection-test");
         RequestOptions {
@@ -1323,38 +1524,41 @@ mod tests {
         }
     }
 
+    fn projected(model_id: &str, messages: Vec<Message>) -> (Value, Vec<Deviation>) {
+        let mut deviations: Vec<Deviation> = Vec::new();
+        let body = build_api_key_body(&options(model_id, messages), &media::ResolvedMap::new(), &mut deviations);
+        (body, deviations)
+    }
+
     /// A session that started on Claude, moved to Gemini, and then narrowed
     /// its tools and changed its instructions mid-way. Gemini reads the
     /// instruction change as user text, the tool list only at the head, and
-    /// only its own thinking token.
+    /// only its own thinking signature.
     #[test]
     fn claude_session_continued_on_gemini_and_narrowed_midway() {
+        let mut claude_thought = ContentBlock::thinking("claude reasoned");
+        claude_thought.meta = Some(json!({ "anthropic-messages": { "model": "claude-opus-5-5", "signature": "c2ln" } }));
         let messages = vec![
             Message::new(Role::System, vec![
                 ContentBlock::text("Be terse."),
                 ContentBlock::tools(vec![schema("read"), schema("exec")]),
             ], None),
             Message::new(Role::User, vec![ContentBlock::text("go")], None),
-            Message::new(Role::Assistant, vec![
-                thought("claude reasoned", "claude-opus-5-5"),
-                ContentBlock::text("a"),
-            ], None),
+            Message::new(Role::Assistant, vec![claude_thought, ContentBlock::text("a")], None),
             Message::new(Role::System, vec![
                 ContentBlock::text("Answer in uppercase."),
                 ContentBlock::tools(vec![schema("read")]),
             ], None),
             Message::new(Role::User, vec![ContentBlock::text("more")], None),
             Message::new(Role::Assistant, vec![
-                thought("gemini reasoned", TARGET),
+                attach_gemini_facet(ContentBlock::thinking("gemini reasoned"), TARGET, Some("c2ln")),
                 ContentBlock::text("b"),
             ], None),
         ];
         let narrowed = messages[3].id.clone();
         let grafted = messages[2].id.clone();
 
-        let opts = options(messages);
-        let mut deviations: Vec<Deviation> = Vec::new();
-        let body = build_api_key_body(&opts, &media::ResolvedMap::new(), &mut deviations);
+        let (body, deviations) = projected(TARGET, messages);
 
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "Be terse.");
         let declarations = body["tools"][0]["functionDeclarations"].as_array().unwrap();
@@ -1384,24 +1588,29 @@ mod tests {
         ]);
     }
 
-    /// The parts of one streamed Gemini reply, in the shape the API sends
-    /// them: a thought summary without a signature, then the turn's
-    /// signature on its first functionCall or on a trailing empty text part.
-    fn streamed(parts: Vec<Value>, model: &str) -> Vec<ContentBlock> {
-        let mut state = GeminiState::new();
-        let mut accumulator = ri::StreamAccumulator::new(model);
-        let chunk = |candidate: Value| SseEvent {
+    /// One chunk of a streamed reply, in the shape the API sends it.
+    fn chunk(parts: Vec<Value>, model: &str, finish_reason: Option<&str>) -> SseEvent {
+        let mut candidate = json!({ "content": { "parts": parts, "role": "model" }, "index": 0 });
+        if let Some(reason) = finish_reason {
+            candidate["finishReason"] = json!(reason);
+        }
+        SseEvent {
             event_type: String::new(),
-            data: json!({ "candidates": [candidate] }).to_string(),
-        };
-        let (last, rest) = parts.split_last().unwrap();
-        for part in rest {
-            for event in state.interpret_sse(&chunk(json!({ "content": { "parts": [part] } }))) {
+            data: json!({ "candidates": [candidate], "modelVersion": model, "responseId": "r1" }).to_string(),
+        }
+    }
+
+    /// The blocks of one streamed Gemini reply: one part per chunk, with the
+    /// finish reason on the last.
+    fn streamed(parts: Vec<Value>, model: &str) -> Vec<ContentBlock> {
+        let mut state = GeminiState::new(model);
+        let mut accumulator = ri::StreamAccumulator::new();
+        let last = parts.len() - 1;
+        for (i, part) in parts.into_iter().enumerate() {
+            let finish_reason = (i == last).then_some("STOP");
+            for event in state.interpret_sse(&chunk(vec![part], model, finish_reason)) {
                 accumulator.feed(&event.unwrap());
             }
-        }
-        for event in state.interpret_sse(&chunk(json!({ "content": { "parts": [last] }, "finishReason": "STOP" }))) {
-            accumulator.feed(&event.unwrap());
         }
         accumulator.finish().content
     }
@@ -1412,12 +1621,7 @@ mod tests {
     /// it arrived on, and nothing it produced is a deviation.
     #[test]
     fn gemini_session_continued_on_the_same_model() {
-        let tool_result = |id: &str| ContentBlock::ToolResult {
-            tool_use_id: id.into(),
-            content: vec![ContentBlock::text("fn main() {}")],
-            is_error: false,
-            details: None,
-        };
+        let tool_result = |id: &str| ContentBlock::tool_result(id, vec![ContentBlock::text("fn main() {}")], false, None);
         let messages = vec![
             Message::new(Role::System, vec![ContentBlock::tools(vec![schema("read")])], None),
             Message::new(Role::User, vec![ContentBlock::text("what is in main.rs")], None),
@@ -1439,16 +1643,14 @@ mod tests {
             ], TARGET), None),
             Message::new(Role::User, vec![ContentBlock::text("go on")], None),
             Message::new(Role::Assistant, vec![
-                ContentBlock::Thinking { thinking: "**Stored before text signatures were kept**".into(), replay: None, model: Some(TARGET.into()) },
+                attach_gemini_facet(ContentBlock::thinking("**Stored before text signatures were kept**"), TARGET, None),
                 ContentBlock::text("lib.rs is empty too."),
             ], None),
             Message::new(Role::User, vec![ContentBlock::text("thanks")], None),
         ];
         let unsigned_message = messages[8].id.clone();
 
-        let opts = options(messages);
-        let mut deviations: Vec<Deviation> = Vec::new();
-        let body = build_api_key_body(&opts, &media::ResolvedMap::new(), &mut deviations);
+        let (body, deviations) = projected(TARGET, messages);
         let contents = body["contents"].as_array().unwrap();
 
         assert_eq!(contents.len(), 9);
@@ -1473,5 +1675,122 @@ mod tests {
             Deviation { message: unsigned_message, block: Some(0), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent } },
         ], "only the turn with no signature on the wire lost its reasoning");
     }
-}
 
+    /// Argon makes two parallel calls, one with an id and one without, then
+    /// runs code, searches, and answers in text signed twice, with an empty
+    /// thought part inside the answer. Its own next request sends every part
+    /// back as it arrived, except that the calls go without ids, code
+    /// execution goes as ri's fenced text, and the search it was never asked
+    /// for is left out. Another Gemini model reads Argon's summary as text and
+    /// everything else the same way.
+    #[test]
+    fn parallel_calls_and_code_execution_sent_back_to_their_model_and_another() {
+        let calls = streamed(vec![
+            json!({ "thought": true, "text": "**Planning**" }),
+            json!({ "functionCall": { "id": "call_1", "name": "read", "args": { "path": "a" } }, "thoughtSignature": "Y2FsbA==" }),
+            json!({ "functionCall": { "name": "read", "args": { "path": "b" } } }),
+            json!({ "text": "" }),
+        ], PRODUCER);
+        let answer = streamed(vec![
+            json!({ "executableCode": { "language": "PYTHON", "code": "print(1 + 1)\n", "id": "call_9" }, "thoughtSignature": "Y29kZQ==" }),
+            json!({ "codeExecutionResult": { "outcome": "OUTCOME_OK", "output": "2\n", "id": "call_9" } }),
+            json!({ "toolCall": { "toolType": "GOOGLE_SEARCH_WEB", "args": { "queries": ["x"] }, "id": "call_8" }, "thoughtSignature": "c2VhcmNo" }),
+            json!({ "text": "Both files ", "thought": false }),
+            json!({ "thought": true, "text": "" }),
+            json!({ "text": "are short.", "thoughtSignature": "bWlk" }),
+            json!({ "text": " Done." }),
+            json!({ "text": "", "thoughtSignature": "ZW5k" }),
+        ], PRODUCER);
+
+        assert_eq!(calls.len(), 3, "the unsigned empty part after the calls is no block");
+        assert_eq!(calls[0].kind, BlockKind::Thinking { thinking: "**Planning**".into() });
+        assert_eq!(facet(&calls[0]).unwrap().model, PRODUCER);
+        assert_eq!(calls[1].kind, BlockKind::ToolUse { id: "call_1".into(), name: "read".into(), input: json!({ "path": "a" }) });
+        assert_eq!(facet(&calls[1]).unwrap().thought_signature.as_deref(), Some("Y2FsbA=="));
+        assert_eq!(calls[2].kind, BlockKind::ToolUse { id: "read_2".into(), name: "read".into(), input: json!({ "path": "b" }) });
+        assert!(facet(&calls[2]).unwrap().id_generated_by_ri);
+
+        let texts: Vec<&str> = answer.iter().map(|b| match &b.kind {
+            BlockKind::Text { text } => text.as_str(),
+            other => panic!("expected text, found {other:?}"),
+        }).collect();
+        assert_eq!(texts, ["```python\nprint(1 + 1)\n```", "```text\n2\n```", "Both files are short.", " Done."]);
+        let differences: Vec<bool> = answer.iter().map(|b| facet(b).unwrap().rebuild_difference.is_some()).collect();
+        assert_eq!(differences, [true, true, false, false], "only code execution fails to rebuild");
+        let signatures: Vec<Option<String>> = answer.iter().map(|b| facet(b).unwrap().thought_signature).collect();
+        assert_eq!(signatures, [Some("Y29kZQ==".into()), None, Some("bWlk".into()), Some("ZW5k".into())]);
+
+        let messages = vec![
+            Message::new(Role::System, vec![ContentBlock::tools(vec![schema("read")])], None),
+            Message::new(Role::User, vec![ContentBlock::text("check a and b")], None),
+            Message::new(Role::Assistant, calls, None),
+            Message::new(Role::User, vec![
+                ContentBlock::tool_result_text("call_1", "short", false, None),
+                ContentBlock::tool_result_text("read_2", "short", false, None),
+            ], None),
+            Message::new(Role::Assistant, answer, None),
+            Message::new(Role::User, vec![ContentBlock::text("thanks")], None),
+        ];
+        let summary_message = messages[2].id.clone();
+        let answer_message = messages[4].id.clone();
+        let changed_by_rebuild = |block| Deviation { message: answer_message.clone(), block: Some(block), by: Side::Client, kind: DeviationKind::BlockChangedByRebuild };
+        let sent_calls = json!([
+            { "functionCall": { "name": "read", "args": { "path": "a" } }, "thoughtSignature": "Y2FsbA==" },
+            { "functionCall": { "name": "read", "args": { "path": "b" } } },
+        ]);
+        let sent_answer = json!([
+            { "text": "```python\nprint(1 + 1)\n```", "thoughtSignature": "Y29kZQ==" },
+            { "text": "```text\n2\n```" },
+            { "text": "Both files are short.", "thoughtSignature": "bWlk" },
+            { "text": " Done.", "thoughtSignature": "ZW5k" },
+        ]);
+
+        let (body, deviations) = projected(PRODUCER, messages.clone());
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 5);
+        assert_eq!(contents[1]["parts"], sent_calls, "Argon's own summary stays home");
+        assert_eq!(contents[2]["parts"][0]["functionResponse"], json!({ "name": "read", "response": { "output": "short" } }));
+        assert_eq!(contents[3]["parts"], sent_answer);
+        assert_eq!(deviations, vec![changed_by_rebuild(0), changed_by_rebuild(1)]);
+
+        let (body, deviations) = projected(TARGET, messages);
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents[1]["parts"], sent_calls);
+        assert_eq!(contents[2]["parts"][0], json!({ "text": "[thinking: **Planning**]" }), "another model reads Argon's summary as user text");
+        assert_eq!(contents[3]["parts"], sent_answer);
+        assert_eq!(deviations, vec![
+            Deviation { message: summary_message, block: Some(0), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText },
+            changed_by_rebuild(0),
+            changed_by_rebuild(1),
+        ]);
+    }
+
+    /// The API reports an overload while the model is still writing its
+    /// thought summary. The summary keeps what streamed, with no facet, as it
+    /// would if the connection dropped.
+    #[test]
+    fn stream_that_breaks_inside_the_summary() {
+        let mut state = GeminiState::new(TARGET);
+        let mut accumulator = ri::StreamAccumulator::new();
+        let overloaded = SseEvent {
+            event_type: String::new(),
+            data: json!({ "error": { "code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE" } }).to_string(),
+        };
+        let chunks = [
+            chunk(vec![json!({ "thought": true, "text": "**Answer" })], TARGET, None),
+            chunk(vec![json!({ "thought": true, "text": "ing**" })], TARGET, None),
+            overloaded,
+        ];
+        let mut failed = false;
+        for event in chunks.iter().flat_map(|c| state.interpret_sse(c)) {
+            match event {
+                Ok(event) => accumulator.feed(&event),
+                Err(_) => failed = true,
+            }
+        }
+        let content = accumulator.finish().content;
+
+        assert!(failed, "the overload reaches the caller as an error");
+        assert_eq!(content, vec![ContentBlock::thinking("**Answering**")]);
+    }
+}

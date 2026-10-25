@@ -8,17 +8,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
-use tracing::error;
 
 use ri::{
-    ApiError, AuthMethod, BlobHash, ContentBlock, Deviation, DeviationKind, DropReason, EventStream,
-    LlmProvider, Message, MessageId, Model, ModelCost, RequestOptions, Role, Side, StreamEvent,
-    ThinkingLevel, ThinkingReplay, ToolSchema, Usage,
+    ApiError, AuthMethod, BlobHash, BlockKind, ContentBlock, Deviation, DeviationKind, DropReason,
+    EventStream, Facet, HasMeta, LlmProvider, Message, MessageId, Model, ModelCost, RequestOptions,
+    Role, Side, StreamEvent, ThinkingLevel, ToolSchema, Usage,
 };
 use crate::sse::{self, SseEvent, SseInterpreter};
 use crate::creds::{self, CredsGuard, Credentials};
+use crate::json_difference::find_json_difference;
 use crate::media;
 use crate::projection;
 
@@ -241,7 +242,7 @@ impl LlmProvider for AnthropicProvider {
         let projection = project(&opts, auth, caps, &resolved);
         let request = build_request(&api_key, auth, &opts.model.id, caps, &projection);
         let bytes = sse::send(request, classify_error).await?;
-        let state = AnthropicState::new(is_oauth, ri::declared_tools(&opts.messages), projection.wire);
+        let state = AnthropicState::new(&opts.model.id, is_oauth, ri::declared_tools(&opts.messages), projection.wire);
         let made_before_sending = futures::stream::iter(
             projection.deviations.into_iter().map(|d| Ok(StreamEvent::Deviation(d))),
         );
@@ -914,7 +915,7 @@ fn project(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &med
         }
         if positional {
             for (b, block) in msg.content.iter().enumerate() {
-                let ContentBlock::Tools { tools } = block else { continue };
+                let BlockKind::Tools { tools } = &block.kind else { continue };
                 let is_head = declarations.first().is_some_and(|d| d.message == index && d.block == b);
                 if !is_head {
                     let (removed, added) = changes_between(in_force.unwrap_or(&[]), tools);
@@ -1023,7 +1024,7 @@ fn tool_declarations(messages: &[Message]) -> Vec<ToolDeclaration<'_>> {
     let mut out = Vec::new();
     for (message, m) in messages.iter().enumerate() {
         for (block, b) in m.content.iter().enumerate() {
-            if let ContentBlock::Tools { tools } = b {
+            if let BlockKind::Tools { tools } = &b.kind {
                 out.push(ToolDeclaration { message, block, tools });
             }
         }
@@ -1180,7 +1181,8 @@ fn convert_message(
     target_model: &str,
     deviations: &mut Vec<Deviation>,
 ) -> (Value, Vec<usize>) {
-    let role = match projection::wire_role(msg) {
+    let wire_role = projection::wire_role(msg);
+    let role = match wire_role {
         Role::Assistant => "assistant",
         // A system message never reaches here: `project` sends the leading
         // run as the system field and every later one through its own path.
@@ -1189,61 +1191,52 @@ fn convert_message(
 
     let mut content: Vec<Value> = Vec::new();
     let mut blocks: Vec<usize> = Vec::new();
-    for (b, block) in msg.content.iter().enumerate() {
-        let value = match block {
+    for (block_index, block) in msg.content.iter().enumerate() {
+        let facet = projection::read_facet::<AnthropicBlockFacet>(block, &msg.id, block_index);
+        let value = match &block.kind {
             // An error block is a note for the operator, never model input.
-            ContentBlock::Error { .. } => None,
+            BlockKind::Error { .. } => None,
             // A declaration is carried by the request head or by a system
             // message; `project` decided which before this call.
-            ContentBlock::Tools { .. } => None,
-            ContentBlock::ToolUse { id, .. } if !complete.contains(id.as_str()) => {
-                deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolCallDemotedToText });
+            BlockKind::Tools { .. } => None,
+            BlockKind::ToolUse { id, .. } if !complete.contains(id.as_str()) => {
+                deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ToolCallDemotedToText });
                 block.tool_as_text().map(|t| json!({ "type": "text", "text": t }))
             }
-            ContentBlock::ToolResult { tool_use_id, .. } if !complete.contains(tool_use_id.as_str()) => {
-                deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolResultDemotedToText });
+            BlockKind::ToolResult { tool_use_id, .. } if !complete.contains(tool_use_id.as_str()) => {
+                deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ToolResultDemotedToText });
                 block.tool_as_text().map(|t| json!({ "type": "text", "text": t }))
             }
-            ContentBlock::Thinking { thinking, replay, model } => {
-                let outcome = wire_thinking(msg.role, target_model, thinking, replay.as_ref(), model.as_deref());
-                match outcome {
-                    WireThinking::Native(v) => Some(v),
-                    WireThinking::Text(t) => {
-                        deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText });
+            BlockKind::Thinking { thinking } => match check_thinking_is_readable(wire_role, target_model, facet.as_ref()) {
+                Ok(()) => build_wire_block_for_request(block, facet.as_ref(), msg, block_index, deviations),
+                Err(reason) => match projection::thinking_as_text(thinking) {
+                    Some(t) => {
+                        deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText });
                         Some(json!({ "type": "text", "text": t }))
                     }
-                    WireThinking::Drop(reason) => {
-                        deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason } });
+                    None => {
+                        deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason } });
                         None
                     }
-                }
-            }
-            _ => convert_content(block, resolved, msg, b, deviations),
+                },
+            },
+            _ => convert_content(block, facet.as_ref(), resolved, msg, block_index, deviations),
         };
         if let Some(v) = value {
             content.push(v);
-            blocks.push(b);
+            blocks.push(block_index);
         }
     }
 
     (json!({ "role": role, "content": content }), blocks)
 }
 
-/// How one thinking block goes to the model.
-enum WireThinking {
-    /// The block itself, replay token included.
-    Native(Value),
-    /// The summary as labeled text; the token stays home.
-    Text(String),
-    /// Nothing: no token this model can use and no text to show.
-    Drop(DropReason),
-}
-
-/// Decide the wire form of a thinking block. A signature is replayed only
-/// when the block names a Claude producer the target reads; a redacted block
-/// the same way, and it has no text to fall back on. An OpenAI item, a
-/// foreign or unknown producer, a token-less block, and any thinking inside a
-/// user-role message go as text.
+/// Whether a thinking block can go to the target model as the Anthropic
+/// block it was, and the reason when it cannot. It can when its message goes
+/// to the API as an assistant message and its Anthropic facet holds a
+/// non-empty signature or redacted data from a Claude model the target
+/// reads. A block from another provider, a block without a facet, and any
+/// thinking in a message that goes as a user message go as text.
 ///
 /// A Claude block the target cannot read goes as its summary text rather
 /// than as the native block the API would drop, so the model still sees the
@@ -1254,39 +1247,35 @@ enum WireThinking {
 /// that carries the message (verified live 2026-09-23). The cost of text is
 /// that a session that swaps models and swaps back loses the thinking
 /// produced in between.
-fn wire_thinking(
-    role: Role,
-    target_model: &str,
-    thinking: &str,
-    replay: Option<&ThinkingReplay>,
-    producer: Option<&str>,
-) -> WireThinking {
-    let as_text = |reason: DropReason| match projection::thinking_as_text(thinking) {
-        Some(t) => WireThinking::Text(t),
-        None => WireThinking::Drop(reason),
-    };
+fn check_thinking_is_readable(role: Role, target_model: &str, facet: Option<&AnthropicBlockFacet>) -> Result<(), DropReason> {
     if role != Role::Assistant {
-        return as_text(DropReason::TokenAbsent);
+        return Err(DropReason::TokenAbsent);
     }
-    match replay {
-        Some(ThinkingReplay::Signature(sig)) | Some(ThinkingReplay::Redacted(sig)) => {
-            let Some(producer) = producer.filter(|p| p.starts_with("claude-")) else {
-                return as_text(DropReason::TokenAbsent);
-            };
-            if !reads_thinking_from(target_model, producer) {
-                return as_text(DropReason::ProducerNotRead);
-            }
-            match replay {
-                Some(ThinkingReplay::Redacted(_)) => WireThinking::Native(json!({
-                    "type": "redacted_thinking", "data": sig,
-                })),
-                _ => WireThinking::Native(json!({
-                    "type": "thinking", "thinking": thinking, "signature": sig,
-                })),
-            }
-        }
-        Some(ThinkingReplay::Encrypted(_)) | None => as_text(DropReason::TokenAbsent),
+    let holds_data = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.is_empty());
+    let Some(facet) = facet.filter(|f| holds_data(&f.signature) || holds_data(&f.redacted_thinking_data)) else {
+        return Err(DropReason::TokenAbsent);
+    };
+    if !reads_thinking_from(target_model, &facet.model) {
+        return Err(DropReason::ProducerNotRead);
     }
+    Ok(())
+}
+
+/// The block as the Anthropic content block it was. A block whose facet
+/// records a rebuild difference is reported, because the form sent is ri's
+/// rebuild and not what the API sent.
+fn build_wire_block_for_request(
+    block: &ContentBlock,
+    facet: Option<&AnthropicBlockFacet>,
+    msg: &Message,
+    block_index: usize,
+    deviations: &mut Vec<Deviation>,
+) -> Option<Value> {
+    let value = build_wire_block(&block.kind, facet)?;
+    if facet.is_some_and(|f| f.rebuild_difference.is_some()) {
+        deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::BlockChangedByRebuild });
+    }
+    Some(value)
 }
 
 /// The Anthropic wire form of one block, or `None` when Claude has nothing to
@@ -1294,26 +1283,27 @@ fn wire_thinking(
 /// blank block is left out. Tool blocks and thinking blocks arrive here only
 /// once `convert_message` has settled their protocol form.
 fn convert_content(
-    c: &ContentBlock,
+    block: &ContentBlock,
+    facet: Option<&AnthropicBlockFacet>,
     resolved: &media::ResolvedMap,
     msg: &Message,
-    block: usize,
+    block_index: usize,
     deviations: &mut Vec<Deviation>,
 ) -> Option<Value> {
-    let value = match c {
-        ContentBlock::Text { text, .. } => {
+    let value = match &block.kind {
+        BlockKind::Text { text } => {
             if text.trim().is_empty() {
                 return None;
             }
-            json!({ "type": "text", "text": text })
+            return build_wire_block_for_request(block, facet, msg, block_index, deviations);
         }
-        ContentBlock::Thinking { thinking, .. } => {
+        BlockKind::Thinking { thinking } => {
             // A thinking block nested inside a tool result: text is all it
             // can be there.
-            deviations.push(Deviation { message: msg.id.clone(), block: Some(block), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText });
+            deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText });
             json!({ "type": "text", "text": projection::thinking_as_text(thinking)? })
         }
-        ContentBlock::Blob { hash, .. } => match resolved.get(hash) {
+        BlockKind::Blob { hash, .. } => match resolved.get(hash) {
             // PDF inline -> document block; everything else inline -> image block.
             Some(media::Resolved::Inline { media_type, b64 }) if media_type == "application/pdf" => json!({
                 "type": "document",
@@ -1324,23 +1314,21 @@ fn convert_content(
                 "source": { "type": "base64", "media_type": media_type, "data": b64 }
             }),
             Some(media::Resolved::Placeholder(t)) => {
-                deviations.push(Deviation { message: msg.id.clone(), block: Some(block), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
+                deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
                 json!({ "type": "text", "text": t })
             }
             // FileUri is not an Anthropic concept; surface as text. A missing
             // entry degrades to descriptive text -- never a drop.
             Some(media::Resolved::FileUri { .. }) | None => {
-                deviations.push(Deviation { message: msg.id.clone(), block: Some(block), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
-                json!({ "type": "text", "text": c.as_text_or_placeholder() })
+                deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
+                json!({ "type": "text", "text": block.as_text_or_placeholder() })
             }
         },
-        ContentBlock::ToolUse { id, name, input, .. } => json!({
-            "type": "tool_use", "id": id, "name": name, "input": input
-        }),
-        ContentBlock::ToolResult { tool_use_id, content, is_error, .. } => {
+        BlockKind::ToolUse { .. } => return build_wire_block_for_request(block, facet, msg, block_index, deviations),
+        BlockKind::ToolResult { tool_use_id, content, is_error, .. } => {
             let content_json: Vec<Value> = content
                 .iter()
-                .filter_map(|b| convert_content(b, resolved, msg, block, deviations))
+                .filter_map(|inner| convert_content(inner, None, resolved, msg, block_index, deviations))
                 .collect();
             json!({
                 "type": "tool_result",
@@ -1349,10 +1337,86 @@ fn convert_content(
                 "is_error": is_error,
             })
         }
-        ContentBlock::Error { .. } | ContentBlock::Tools { .. } => return None,
-        ContentBlock::Unknown(v) => v.clone(),
+        BlockKind::Error { .. } | BlockKind::Tools { .. } => return None,
     };
     Some(value)
+}
+
+/// What an Anthropic content block holds beyond ri's canonical kind: the
+/// fields the API needs back on a later turn, and the model that wrote the
+/// block. A thinking block always carries one. A text or tool-use block
+/// carries one only when its rebuild differed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct AnthropicBlockFacet {
+    /// The model that served the reply, as `message_start` names it.
+    model: String,
+    /// The `signature` of a `thinking` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
+    /// The `data` of a `redacted_thinking` block. A thinking block that
+    /// holds it goes back as `redacted_thinking`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redacted_thinking_data: Option<String>,
+    /// How ri's rebuild of the block differed from what the API sent, one
+    /// difference per line. Each request that sends the rebuild reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebuild_difference: Option<String>,
+}
+
+impl Facet for AnthropicBlockFacet {
+    const KEY: &'static str = "anthropic-messages";
+}
+
+/// Read one finished Anthropic content block into ri's kind and the
+/// Anthropic facet, or `None` for a type ri does not read.
+fn parse_wire_block(wire_block: &Value, served_model: &str) -> Option<(BlockKind, Option<AnthropicBlockFacet>)> {
+    let field = |name: &str| wire_block[name].as_str().unwrap_or("").to_string();
+    let facet = |signature: Option<String>, redacted_thinking_data: Option<String>| AnthropicBlockFacet {
+        model: served_model.to_string(),
+        signature,
+        redacted_thinking_data,
+        rebuild_difference: None,
+    };
+    match wire_block["type"].as_str()? {
+        "text" => Some((BlockKind::Text { text: field("text") }, None)),
+        "thinking" => {
+            let signature = Some(field("signature")).filter(|s| !s.is_empty());
+            Some((BlockKind::Thinking { thinking: field("thinking") }, Some(facet(signature, None))))
+        }
+        "redacted_thinking" => {
+            let data = Some(field("data")).filter(|d| !d.is_empty());
+            Some((BlockKind::Thinking { thinking: String::new() }, Some(facet(None, data))))
+        }
+        "tool_use" => Some((
+            BlockKind::ToolUse { id: field("id"), name: field("name"), input: wire_block["input"].clone() },
+            None,
+        )),
+        _ => None,
+    }
+}
+
+/// The Anthropic content block for a block of a kind the API sends, built
+/// from the kind and the Anthropic facet, or `None` when the API has no form
+/// for it: a kind the API never sends, or a thinking block without a
+/// signature or redacted data, which the API never sends and refuses.
+/// Projection sends this form, and the rebuild check compares it with what
+/// the API sent, so the two cannot drift apart.
+fn build_wire_block(kind: &BlockKind, facet: Option<&AnthropicBlockFacet>) -> Option<Value> {
+    match kind {
+        BlockKind::Text { text } => Some(json!({ "type": "text", "text": text })),
+        BlockKind::Thinking { thinking } => {
+            let facet = facet?;
+            match (facet.redacted_thinking_data.as_deref(), facet.signature.as_deref()) {
+                (Some(data), _) if !data.is_empty() => Some(json!({ "type": "redacted_thinking", "data": data })),
+                (_, Some(signature)) if !signature.is_empty() => {
+                    Some(json!({ "type": "thinking", "thinking": thinking, "signature": signature }))
+                }
+                _ => None,
+            }
+        }
+        BlockKind::ToolUse { id, name, input } => Some(json!({ "type": "tool_use", "id": id, "name": name, "input": input })),
+        BlockKind::Tools { .. } | BlockKind::Blob { .. } | BlockKind::ToolResult { .. } | BlockKind::Error { .. } => None,
+    }
 }
 
 /// Map an Anthropic error response to an `ApiError`. Anthropic's transient
@@ -1385,19 +1449,12 @@ fn classify_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> ApiEr
 
 // -- SSE interpretation --
 
-#[derive(Debug)]
-enum AnthropicBlock {
-    Text,
-    Thinking,
-    /// A safety-redacted thinking block: its whole payload arrives in the
-    /// start event as `data`, and it must go back to the API unchanged.
-    RedactedThinking { data: String },
-    ToolUse { id: String },
-}
-
 struct AnthropicState {
-    blocks: HashMap<usize, AnthropicBlock>,
-    signatures: HashMap<usize, String>,
+    /// Each content block the API is still sending, by its index.
+    partial_wire_blocks: HashMap<usize, PartialWireBlock>,
+    /// The model serving the reply: the requested model until
+    /// `message_start` names the one that serves it.
+    served_model: String,
     usage: Usage,
     raw_usage: serde_json::Map<String, Value>,
     is_oauth: bool,
@@ -1408,11 +1465,21 @@ struct AnthropicState {
     wire: Vec<WireMessage>,
 }
 
+/// A content block the API is still sending: the `content_block` from its
+/// start event with the text, thinking, signature, and citation deltas
+/// applied, the tool input as the JSON text streamed so far, and the type of
+/// each delta ri did not apply.
+struct PartialWireBlock {
+    wire_block: Value,
+    input_json: String,
+    unread_delta_types: Vec<String>,
+}
+
 impl AnthropicState {
-    fn new(is_oauth: bool, declared_tools: Vec<ToolSchema>, wire: Vec<WireMessage>) -> Self {
+    fn new(requested_model: &str, is_oauth: bool, declared_tools: Vec<ToolSchema>, wire: Vec<WireMessage>) -> Self {
         Self {
-            blocks: HashMap::new(),
-            signatures: HashMap::new(),
+            partial_wire_blocks: HashMap::new(),
+            served_model: requested_model.to_string(),
             usage: Usage::default(),
             raw_usage: serde_json::Map::new(),
             is_oauth,
@@ -1425,6 +1492,84 @@ impl AnthropicState {
     fn remap_tool_name(&self, name: String) -> String {
         if !self.is_oauth { return name; }
         from_claude_code_name(&name, &self.declared_tools)
+    }
+
+    /// Turn a content block the API has closed into ri's block, and check
+    /// that the block rebuilds into what the API sent. A difference, or a
+    /// delta ri did not apply, is logged and recorded in the facet. A call
+    /// whose input is not complete JSON becomes an error block, so no harness
+    /// runs it. `None` for a type ri does not read.
+    fn finish_wire_block(&self, partial_wire_block: PartialWireBlock) -> Option<ContentBlock> {
+        let PartialWireBlock { mut wire_block, input_json, unread_delta_types } = partial_wire_block;
+        if wire_block["type"] == "tool_use" && !input_json.is_empty() {
+            match serde_json::from_str::<Value>(&input_json) {
+                Ok(input) => wire_block["input"] = input,
+                Err(e) => {
+                    let name = self.remap_tool_name(wire_block["name"].as_str().unwrap_or("").to_string());
+                    tracing::warn!(
+                        "Anthropic closed the call to [{}] while its input was not complete JSON, \
+                         so ri keeps the call as an error and does not run it: {}",
+                        name, e
+                    );
+                    let id = wire_block["id"].as_str().unwrap_or("");
+                    return Some(ContentBlock::error_for_unfinished_tool_call(id, name, input_json));
+                }
+            }
+        }
+        self.normalize_wire_block(&mut wire_block);
+        let (kind, mut facet) = parse_wire_block(&wire_block, &self.served_model)?;
+        let rebuilt_wire_block = build_wire_block(&kind, facet.as_ref()).unwrap_or(Value::Null);
+        let mut differences: Vec<String> = unread_delta_types
+            .iter()
+            .map(|t| format!("a [{t}] delta is missing from ri's form, because ri does not read that type"))
+            .collect();
+        differences.extend(find_json_difference(&wire_block, &rebuilt_wire_block));
+        if !differences.is_empty() {
+            let difference = differences.join("\n");
+            tracing::warn!(
+                "Anthropic sent a [{}] block that ri does not rebuild exactly, so later requests send ri's form. \
+                 Each line compares what Anthropic sent (expected) with ri's form (found):\n{}",
+                wire_block["type"].as_str().unwrap_or(""), difference
+            );
+            facet
+                .get_or_insert_with(|| AnthropicBlockFacet {
+                    model: self.served_model.clone(),
+                    signature: None,
+                    redacted_thinking_data: None,
+                    rebuild_difference: None,
+                })
+                .rebuild_difference = Some(difference);
+        }
+        let mut block = ContentBlock::from(kind);
+        if let Some(facet) = facet {
+            if let Err(e) = block.set_facet(&facet) {
+                tracing::error!(
+                    "ri could not store the Anthropic facet of a [{}] block: {}",
+                    wire_block["type"].as_str().unwrap_or(""), e
+                );
+            }
+        }
+        Some(block)
+    }
+
+    /// Bring a block the API sent to the form ri rebuilds, where the two
+    /// differ only in how they write the same thing: a direct `caller` is the
+    /// default, an empty or null `citations` list is no list, and a tool's
+    /// name is ri's name rather than the Claude Code name sent over OAuth.
+    fn normalize_wire_block(&self, wire_block: &mut Value) {
+        let Some(fields) = wire_block.as_object_mut() else { return };
+        if fields.get("citations").is_some_and(|c| c.is_null() || c.as_array().is_some_and(|a| a.is_empty())) {
+            fields.remove("citations");
+        }
+        if fields.get("caller") == Some(&json!({ "type": "direct" })) {
+            fields.remove("caller");
+        }
+        if fields.get("type").and_then(Value::as_str) == Some("tool_use") {
+            if let Some(name) = fields.get("name").and_then(Value::as_str) {
+                let name = self.remap_tool_name(name.to_string());
+                fields.insert("name".into(), Value::String(name));
+            }
+        }
     }
 
     /// Turn the API's `input_transformations` array into deviations. Each
@@ -1476,6 +1621,15 @@ impl AnthropicState {
     }
 }
 
+/// Append streamed text to a string field of an open block. A field the
+/// start event did not carry starts empty.
+fn append_text_to_field(wire_block: &mut Value, field: &str, text: &str) {
+    let Some(fields) = wire_block.as_object_mut() else { return };
+    if let Value::String(s) = fields.entry(field).or_insert_with(|| Value::String(String::new())) {
+        s.push_str(text);
+    }
+}
+
 impl SseInterpreter for AnthropicState {
     fn interpret(&mut self, sse: &SseEvent) -> Vec<Result<StreamEvent, ApiError>> {
         let mut out = Vec::new();
@@ -1489,32 +1643,22 @@ impl SseInterpreter for AnthropicState {
                         return out;
                     }
                 };
-                let block_type = parsed["content_block"]["type"].as_str().unwrap_or("");
                 let index = parsed["index"].as_u64().unwrap_or(0) as usize;
-
-                match block_type {
-                    "text" => {
-                        self.blocks.insert(index, AnthropicBlock::Text);
-                        out.push(Ok(StreamEvent::TextStart));
-                    }
-                    "thinking" => {
-                        self.blocks.insert(index, AnthropicBlock::Thinking);
-                        out.push(Ok(StreamEvent::ThinkingStart));
-                    }
-                    "redacted_thinking" => {
-                        let data = parsed["content_block"]["data"].as_str().unwrap_or("").to_string();
-                        self.blocks.insert(index, AnthropicBlock::RedactedThinking { data });
-                        out.push(Ok(StreamEvent::ThinkingStart));
-                    }
+                let wire_block = parsed["content_block"].clone();
+                match wire_block["type"].as_str().unwrap_or("") {
+                    "text" => out.push(Ok(StreamEvent::TextStart)),
+                    "thinking" | "redacted_thinking" => out.push(Ok(StreamEvent::ThinkingStart)),
                     "tool_use" => {
-                        let id = parsed["content_block"]["id"].as_str().unwrap_or("").to_string();
-                        let raw_name = parsed["content_block"]["name"].as_str().unwrap_or("").to_string();
-                        let name = self.remap_tool_name(raw_name);
-                        self.blocks.insert(index, AnthropicBlock::ToolUse { id: id.clone() });
+                        let id = wire_block["id"].as_str().unwrap_or("").to_string();
+                        let name = self.remap_tool_name(wire_block["name"].as_str().unwrap_or("").to_string());
                         out.push(Ok(StreamEvent::ToolCallStart { id, name }));
                     }
-                    other => { error!("Unknown content block type: [{}]", other); }
+                    other => tracing::warn!(
+                        "Anthropic sent a content block of unknown type [{}], which ri leaves out of the reply",
+                        other
+                    ),
                 }
+                self.partial_wire_blocks.insert(index, PartialWireBlock { wire_block, input_json: String::new(), unread_delta_types: Vec::new() });
             }
 
             "content_block_delta" => {
@@ -1526,31 +1670,51 @@ impl SseInterpreter for AnthropicState {
                     }
                 };
                 let index = parsed["index"].as_u64().unwrap_or(0) as usize;
-                let delta_type = parsed["delta"]["type"].as_str().unwrap_or("");
-
-                match delta_type {
+                let delta = &parsed["delta"];
+                let Some(partial) = self.partial_wire_blocks.get_mut(&index) else {
+                    tracing::warn!("Anthropic sent a delta for block [{}], which is not open, so ri leaves it out", index);
+                    return out;
+                };
+                match delta["type"].as_str().unwrap_or("") {
                     "text_delta" => {
-                        let text = parsed["delta"]["text"].as_str().unwrap_or("").to_string();
-                        out.push(Ok(StreamEvent::TextDelta(text)));
-                    }
-                    "thinking_delta" => {
-                        let text = parsed["delta"]["thinking"].as_str().unwrap_or("").to_string();
-                        out.push(Ok(StreamEvent::ThinkingDelta(text)));
-                    }
-                    "input_json_delta" => {
-                        let partial = parsed["delta"]["partial_json"].as_str().unwrap_or("").to_string();
-                        if let Some(AnthropicBlock::ToolUse { id }) = self.blocks.get(&index) {
-                            out.push(Ok(StreamEvent::ToolCallDelta {
-                                id: id.clone(),
-                                json_fragment: partial,
-                            }));
+                        let text = delta["text"].as_str().unwrap_or("");
+                        append_text_to_field(&mut partial.wire_block, "text", text);
+                        if partial.wire_block["type"] == "text" {
+                            out.push(Ok(StreamEvent::TextDelta(text.to_string())));
                         }
                     }
-                    "signature_delta" => {
-                        let sig = parsed["delta"]["signature"].as_str().unwrap_or("");
-                        self.signatures.entry(index).or_default().push_str(sig);
+                    "thinking_delta" => {
+                        let thinking = delta["thinking"].as_str().unwrap_or("");
+                        append_text_to_field(&mut partial.wire_block, "thinking", thinking);
+                        if partial.wire_block["type"] == "thinking" {
+                            out.push(Ok(StreamEvent::ThinkingDelta(thinking.to_string())));
+                        }
                     }
-                    other => { error!("Unknown delta type: [{}]", other); }
+                    "input_json_delta" if partial.wire_block["type"] == "tool_use" => {
+                        let fragment = delta["partial_json"].as_str().unwrap_or("");
+                        partial.input_json.push_str(fragment);
+                        out.push(Ok(StreamEvent::ToolCallDelta {
+                            id: partial.wire_block["id"].as_str().unwrap_or("").to_string(),
+                            json_fragment: fragment.to_string(),
+                        }));
+                    }
+                    "signature_delta" => {
+                        append_text_to_field(&mut partial.wire_block, "signature", delta["signature"].as_str().unwrap_or(""));
+                    }
+                    "citations_delta" => {
+                        let citation = delta["citation"].clone();
+                        if let Some(fields) = partial.wire_block.as_object_mut() {
+                            match fields.entry("citations").or_insert(Value::Null) {
+                                Value::Array(citations) => citations.push(citation),
+                                other => *other = json!([citation]),
+                            }
+                        }
+                    }
+                    other => {
+                        if !partial.unread_delta_types.iter().any(|t| t == other) {
+                            partial.unread_delta_types.push(other.to_string());
+                        }
+                    }
                 }
             }
 
@@ -1563,25 +1727,32 @@ impl SseInterpreter for AnthropicState {
                     }
                 };
                 let index = parsed["index"].as_u64().unwrap_or(0) as usize;
-                let sig = self.signatures.remove(&index).filter(|s| !s.is_empty());
-                if let Some(block) = self.blocks.get(&index) {
-                    match block {
-                        AnthropicBlock::Text => out.push(Ok(StreamEvent::TextEnd { sig: sig.clone() })),
-                        AnthropicBlock::Thinking => out.push(Ok(StreamEvent::ThinkingEnd {
-                            replay: sig.map(ThinkingReplay::Signature),
-                        })),
-                        AnthropicBlock::RedactedThinking { data } => out.push(Ok(StreamEvent::ThinkingEnd {
-                            replay: Some(ThinkingReplay::Redacted(data.clone())),
-                        })),
-                        AnthropicBlock::ToolUse { id } => {
-                            out.push(Ok(StreamEvent::ToolCallEnd { id: id.clone(), sig }));
-                        }
-                    }
+                let Some(partial) = self.partial_wire_blocks.remove(&index) else {
+                    tracing::warn!("Anthropic closed block [{}], which is not open", index);
+                    return out;
+                };
+                if let Some(block) = self.finish_wire_block(partial) {
+                    out.push(Ok(StreamEvent::BlockEnd(block)));
                 }
             }
 
             "message_start" => {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&sse.data) {
+                    match parsed["message"]["model"].as_str() {
+                        Some(served) => {
+                            if served != self.served_model {
+                                tracing::warn!(
+                                    "Anthropic served the request with [{}] instead of the requested [{}]",
+                                    served, self.served_model
+                                );
+                            }
+                            self.served_model = served.to_string();
+                        }
+                        None => tracing::warn!(
+                            "Anthropic named no serving model in message_start, so the reply's blocks record the requested [{}]",
+                            self.served_model
+                        ),
+                    }
                     if let Some(usage) = parsed.get("message").and_then(|m| m.get("usage")) {
                         // Anthropic reports input_tokens as non-cached only.
                         // Normalize to total prompt context (matching Gemini's promptTokenCount).
@@ -1672,7 +1843,7 @@ impl SseInterpreter for AnthropicState {
                 out.push(Err(classify_error(0, &sse.data, None)));
             }
 
-            other => { error!("Unknown SSE event type: [{}]", other); }
+            other => tracing::warn!("Anthropic sent a stream event of unknown type [{}], which ri ignores", other),
         }
 
         out
@@ -1705,11 +1876,21 @@ mod tests {
     }
 
     fn signed(model: &str) -> ContentBlock {
-        ContentBlock::Thinking {
-            thinking: "hm".into(),
-            replay: Some(ThinkingReplay::Signature("c2ln".into())),
-            model: Some(model.into()),
-        }
+        let mut block = ContentBlock::thinking("hm");
+        block
+            .set_facet(&AnthropicBlockFacet {
+                model: model.into(),
+                signature: Some("c2ln".into()),
+                redacted_thinking_data: None,
+                rebuild_difference: None,
+            })
+            .unwrap();
+        block
+    }
+
+    fn attach_meta(mut block: ContentBlock, meta: Value) -> ContentBlock {
+        block.meta = Some(meta);
+        block
     }
 
     fn options(model_id: &str, messages: Vec<Message>) -> RequestOptions {
@@ -1776,30 +1957,39 @@ mod tests {
     }
 
     /// A context grafted together from several producers: a Gemini block, an
-    /// OpenAI block, a block without a producer, and a system message that
-    /// lands right after an assistant turn.
+    /// OpenAI block, a Claude block whose facet lost its model, and a system
+    /// message that lands right after an assistant turn.
     #[test]
     fn grafted_context_from_several_producers() {
         let messages = vec![
             system(vec![ContentBlock::text("Be terse.")]),
             user("go"),
-            assistant(vec![signed("gemini-3.1-pro-preview"), ContentBlock::text("a")]),
             assistant(vec![
-                ContentBlock::Thinking { thinking: String::new(), replay: Some(ThinkingReplay::Encrypted("{}".into())), model: Some("gpt-5.5".into()) },
+                attach_meta(ContentBlock::thinking("hm"), json!({ "gemini-generate-content": { "thought_signature": "c2ln", "model": "gemini-3.1-pro-preview" } })),
+                ContentBlock::text("a"),
+            ]),
+            assistant(vec![
+                attach_meta(ContentBlock::thinking(""), json!({ "openai-responses": { "encrypted_content": "gAAA", "model": "gpt-5.5" } })),
                 ContentBlock::text("b"),
             ]),
             system(vec![ContentBlock::text("Now be verbose.")]),
             user("more"),
-            assistant(vec![ContentBlock::Thinking { thinking: "old".into(), replay: Some(ThinkingReplay::Signature("c2ln".into())), model: None }, ContentBlock::text("c")]),
+            assistant(vec![
+                attach_meta(ContentBlock::thinking("old"), json!({ "anthropic-messages": { "signature": "c2ln" } })),
+                ContentBlock::text("c"),
+            ]),
+            assistant(vec![signed("claude-opus-5-5"), ContentBlock::tool_result_text("toolu_9", "ok", false, None)]),
         ];
         let p = projected("claude-opus-5-5", messages);
         let wire = p.body["messages"].as_array().unwrap();
         assert_eq!(wire[1]["content"][0]["text"], "[thinking: hm]", "a Gemini signature never goes to Claude");
         assert_eq!(wire[2]["content"].as_array().unwrap().len(), 1, "an empty OpenAI item is dropped");
         assert_eq!(wire[3]["role"], "user", "a system message after an assistant turn is demoted");
-        assert_eq!(wire[5]["content"][0]["text"], "[thinking: old]", "an unprovenanced signature is not trusted");
+        assert_eq!(wire[5]["content"][0]["text"], "[thinking: old]", "a facet without its model does not parse, so its signature stays home");
+        assert_eq!(wire[6]["role"], "user", "an assistant message holding a tool result goes as a user message");
+        assert_eq!(wire[6]["content"][0]["text"], "[thinking: hm]", "so its signed thinking goes as text");
         let kinds: Vec<&DeviationKind> = p.deviations.iter().map(|d| &d.kind).collect();
-        assert_eq!(kinds.iter().filter(|k| ***k == DeviationKind::ThinkingDemotedToText).count(), 2);
+        assert_eq!(kinds.iter().filter(|k| ***k == DeviationKind::ThinkingDemotedToText).count(), 3);
         assert!(kinds.contains(&&DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent }));
         assert!(kinds.contains(&&DeviationKind::SystemDemotedToUser));
     }
@@ -1821,9 +2011,9 @@ mod tests {
 
     #[test]
     fn transformation_paths_map_back_to_context_blocks() {
-        let m = assistant(vec![ContentBlock::Error { message: "x".into(), details: None }, signed("claude-opus-5-5")]);
+        let m = assistant(vec![ContentBlock::error("x"), signed("claude-opus-5-5")]);
         let id = m.id.clone();
-        let state = AnthropicState::new(false, vec![], vec![
+        let state = AnthropicState::new("claude-opus-5-5", false, vec![], vec![
             WireMessage { source: MessageId::new("u"), blocks: vec![0] },
             WireMessage { source: id.clone(), blocks: vec![1] },
         ]);
@@ -1842,5 +2032,239 @@ mod tests {
             }
             other => panic!("unexpected {:?}", other.as_ref().map(|_| ())),
         }
+    }
+
+    /// The reply of one streamed request over OAuth: a signed thinking block,
+    /// a redacted one, text, a direct call under its Claude Code name, and a
+    /// call with a caller ri does not model.
+    const STREAMED_REPLY: &str = r#"event: message_start
+data: {"type":"message_start","message":{"model":"claude-opus-5-5","id":"msg_1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: ping
+data: {"type": "ping"}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Two cities"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":", two calls."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EtgECrgB"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"EmwKAhgB"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":"","citations":[]}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Checking both."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: content_block_start
+data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_1","name":"Read","input":{},"caller":{"type":"direct"}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"pa"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"ris\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":3}
+
+event: content_block_start
+data: {"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"toolu_2","name":"Read","input":{},"caller":{"type":"code_execution_20250825","tool_id":"srvtoolu_1"}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"rome\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":4}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":40}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+    fn streamed(sse: &str, requested_model: &str, declared_tools: Vec<ToolSchema>) -> ri::Reply {
+        let mut parser = sse::SseParser::new();
+        let mut events = parser.feed(sse);
+        events.extend(parser.flush());
+        let mut state = AnthropicState::new(requested_model, true, declared_tools, Vec::new());
+        let mut accumulator = ri::StreamAccumulator::new();
+        for event in &events {
+            for e in state.interpret(event) {
+                accumulator.feed(&e.unwrap());
+            }
+        }
+        accumulator.finish()
+    }
+
+    /// A streamed reply with every block type ri reads goes back to the model
+    /// that wrote it as Anthropic sent it, except the call with a caller ri
+    /// does not model, which goes in ri's form and is reported. An older
+    /// model gets the thinking as text and nothing of the redacted block.
+    #[test]
+    fn streamed_reply_sent_back_to_its_model_and_an_older_one() {
+        let reply = streamed(STREAMED_REPLY, "claude-opus-5-5", vec![schema("read")]);
+        let kinds: Vec<serde_json::Value> = reply.content.iter().map(|b| serde_json::to_value(&b.kind).unwrap()).collect();
+        assert_eq!(kinds, vec![
+            json!({ "type": "thinking", "thinking": "Two cities, two calls." }),
+            json!({ "type": "thinking", "thinking": "" }),
+            json!({ "type": "text", "text": "Checking both." }),
+            json!({ "type": "tool_use", "id": "toolu_1", "name": "read", "input": { "path": "paris" } }),
+            json!({ "type": "tool_use", "id": "toolu_2", "name": "read", "input": { "path": "rome" } }),
+        ]);
+        let facets: Vec<Option<AnthropicBlockFacet>> = reply.content.iter().map(|b| b.facet().map(Result::unwrap)).collect();
+        assert_eq!(facets[0].as_ref().unwrap().signature.as_deref(), Some("EtgECrgB"));
+        assert_eq!(facets[0].as_ref().unwrap().model, "claude-opus-5-5");
+        assert_eq!(facets[1].as_ref().unwrap().redacted_thinking_data.as_deref(), Some("EmwKAhgB"));
+        assert!(facets[2].is_none() && facets[3].is_none(), "text and a direct call rebuild exactly, so they carry no facet");
+        let difference = facets[4].as_ref().unwrap().rebuild_difference.as_deref().unwrap();
+        assert!(difference.starts_with("[/caller] is missing"), "{difference}");
+
+        let results = Message::new(Role::User, vec![
+            ContentBlock::tool_result_text("toolu_1", "18 C", false, None),
+            ContentBlock::tool_result_text("toolu_2", "21 C", false, None),
+        ], None);
+        let reply_message = assistant(reply.content);
+        let reply_id = reply_message.id.clone();
+        let messages = vec![user("weather?"), reply_message, results];
+
+        let p = projected("claude-opus-5-5", messages.clone());
+        assert_eq!(p.body["messages"][1]["content"], json!([
+            { "type": "thinking", "thinking": "Two cities, two calls.", "signature": "EtgECrgB" },
+            { "type": "redacted_thinking", "data": "EmwKAhgB" },
+            { "type": "text", "text": "Checking both." },
+            { "type": "tool_use", "id": "toolu_1", "name": "read", "input": { "path": "paris" } },
+            { "type": "tool_use", "id": "toolu_2", "name": "read", "input": { "path": "rome" } },
+        ]));
+        assert_eq!(p.deviations, vec![Deviation { message: reply_id.clone(), block: Some(4), by: Side::Client, kind: DeviationKind::BlockChangedByRebuild }]);
+
+        let p = projected("claude-opus-5", messages);
+        assert_eq!(p.body["messages"][1]["content"][0], json!({ "type": "text", "text": "[thinking: Two cities, two calls.]" }));
+        assert_eq!(p.body["messages"][1]["content"].as_array().unwrap().len(), 4, "the redacted block has no text to fall back on");
+        let kinds: Vec<&DeviationKind> = p.deviations.iter().map(|d| &d.kind).collect();
+        assert_eq!(kinds, vec![
+            &DeviationKind::ThinkingDemotedToText,
+            &DeviationKind::ThinkingDropped { reason: DropReason::ProducerNotRead },
+            &DeviationKind::BlockChangedByRebuild,
+        ]);
+    }
+
+    /// A stream that breaks inside a call keeps what came before it, and the
+    /// half-sent call becomes an error that never runs.
+    #[test]
+    fn stream_that_breaks_inside_a_call() {
+        let cut = STREAMED_REPLY.split("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}").next().unwrap();
+        let reply = streamed(cut, "claude-opus-5-5", vec![schema("read")]);
+        assert_eq!(reply.content.len(), 4);
+        match &reply.content[3].kind {
+            BlockKind::Error { details: Some(details), .. } => {
+                assert_eq!(details["tool_use_id"], "toolu_1");
+                assert_eq!(details["partial_arguments"], "{\"path\": \"paris\"}");
+            }
+            other => panic!("expected an error block, got {other:?}"),
+        }
+    }
+
+    const ANSWER_CUT_OFF_INSIDE_A_CALL: &str = r#"event: message_start
+data: {"type":"message_start","message":{"model":"claude-opus-5-5","id":"msg_2","type":"message","role":"assistant","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":"","citations":null}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://example.com","title":"Example","cited_text":"Rust 1.99.1","encrypted_index":"Eo8BCioIAhgB"}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Rust 1.99.1 is the latest."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"emphasis_delta","level":2}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"redacted_thinking","data":""}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: content_block_start
+data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_3","name":"Read","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"ro"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":3}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":4096}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+    /// An answer whose text cites a search result and carries a delta ri
+    /// does not read, then a redacted block without data, cut off by the
+    /// token limit inside a call. The empty text block is left out, the cited
+    /// text records both differences and goes back in ri's form with a
+    /// report, the redacted block never goes back without its data, and the
+    /// call Anthropic closed with half its input becomes an error that never
+    /// runs.
+    #[test]
+    fn answer_with_a_citation_cut_off_inside_a_call() {
+        let reply = streamed(ANSWER_CUT_OFF_INSIDE_A_CALL, "claude-opus-5-5", vec![schema("read")]);
+        assert_eq!(serde_json::to_value(&reply.content[0].kind).unwrap(), json!({ "type": "text", "text": "Rust 1.99.1 is the latest." }));
+        let difference = reply.content[0].facet::<AnthropicBlockFacet>().unwrap().unwrap().rebuild_difference.unwrap();
+        assert!(difference.contains("[emphasis_delta]") && difference.contains("[/citations] is missing"), "{difference}");
+        let redacted = reply.content[1].facet::<AnthropicBlockFacet>().unwrap().unwrap();
+        assert!(redacted.redacted_thinking_data.is_none() && redacted.rebuild_difference.is_some(), "{redacted:?}");
+        match &reply.content[2].kind {
+            BlockKind::Error { details: Some(details), .. } => {
+                assert_eq!(details["tool"], "read");
+                assert_eq!(details["partial_arguments"], "{\"path\": \"ro");
+            }
+            other => panic!("expected an error block, got {other:?}"),
+        }
+        assert!(!reply.content.iter().any(|b| matches!(b.kind, BlockKind::ToolUse { .. })), "the cut-off call must not run");
+
+        let reply_message = assistant(reply.content);
+        let reply_id = reply_message.id.clone();
+        let p = projected("claude-opus-5-5", vec![user("latest rust?"), reply_message]);
+        assert_eq!(p.body["messages"][1]["content"], json!([{ "type": "text", "text": "Rust 1.99.1 is the latest." }]));
+        assert_eq!(p.deviations, vec![
+            Deviation { message: reply_id.clone(), block: Some(0), by: Side::Client, kind: DeviationKind::BlockChangedByRebuild },
+            Deviation { message: reply_id, block: Some(1), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent } },
+        ]);
     }
 }

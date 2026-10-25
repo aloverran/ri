@@ -8,7 +8,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::model::ContentBlock;
+use crate::model::{BlockKind, ContentBlock};
 
 /// Tool schema sent to the LLM API so it knows what tools are available.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,8 +66,8 @@ impl ToolOutput {
     pub fn text_str(&self) -> String {
         self.content
             .iter()
-            .filter_map(|b| match b {
-                ContentBlock::Text { text, .. } => Some(text.as_str()),
+            .filter_map(|b| match &b.kind {
+                BlockKind::Text { text } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()

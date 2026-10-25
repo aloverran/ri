@@ -1,5 +1,5 @@
 //! Provider-agnostic blob resolution: the bridge from a content-addressed
-//! `ContentBlock::Blob` (just `{media_type, hash, size}`) to bytes a provider
+//! `BlockKind::Blob` (just `{media_type, hash, size}`) to bytes a provider
 //! can actually transmit.
 //!
 //! The norm is to **inject the bytes**. A provider's async `stream()` runs a
@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
-use ri::{BlobHash, Blobs, ContentBlock, Message};
+use ri::{BlobHash, Blobs, BlockKind, ContentBlock, Message};
 
 /// What a single blob resolved to for one provider request.
 pub enum Resolved {
@@ -72,13 +72,13 @@ pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 pub fn collect_blobs(messages: &[Message]) -> Vec<(String, BlobHash, u64)> {
     fn walk(blocks: &[ContentBlock], out: &mut Vec<(String, BlobHash, u64)>, seen: &mut HashSet<BlobHash>) {
         for b in blocks {
-            match b {
-                ContentBlock::Blob { media_type, hash, size, .. } => {
+            match &b.kind {
+                BlockKind::Blob { media_type, hash, size, .. } => {
                     if seen.insert(hash.clone()) {
                         out.push((media_type.clone(), hash.clone(), *size));
                     }
                 }
-                ContentBlock::ToolResult { content, .. } => walk(content, out, seen),
+                BlockKind::ToolResult { content, .. } => walk(content, out, seen),
                 _ => {}
             }
         }

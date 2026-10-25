@@ -75,6 +75,9 @@ struct PoolInner {
     messages: HashMap<MessageId, Message>,
     contexts: HashMap<ContextId, Context>,
     refs: HashMap<RefId, Ref>,
+    /// Each message whose stored line failed to parse, with the reason. Kept
+    /// so resolution reports the message as unreadable rather than missing.
+    unreadable_messages: HashMap<MessageId, String>,
     /// First-write wall-clock of each message and context: the instant the
     /// store persisted the atom. Immutable atoms are written once, so this
     /// is their insertion time. Absent for legacy lines that predate the
@@ -114,6 +117,7 @@ impl Pool {
                 messages: HashMap::new(),
                 contexts: HashMap::new(),
                 refs: HashMap::new(),
+                unreadable_messages: HashMap::new(),
                 message_inserted: HashMap::new(),
                 context_inserted: HashMap::new(),
                 ref_created: HashMap::new(),
@@ -253,14 +257,20 @@ impl Pool {
     }
 
     /// Resolve an ordered list of message IDs to their messages. Skips
-    /// missing IDs but warns -- unresolved ids are usually a bug worth
-    /// surfacing.
+    /// missing and unreadable IDs but warns -- an unresolved id is usually a
+    /// bug worth surfacing, and an unreadable one names the stored block
+    /// that failed to parse.
     pub fn resolve(&self, ids: &[MessageId]) -> Vec<Message> {
         let inner = self.inner.lock().unwrap();
         ids.iter().filter_map(|id| {
             let msg = inner.messages.get(id).cloned();
             if msg.is_none() {
-                tracing::warn!("Message [{}] not found during context resolution", id);
+                match inner.unreadable_messages.get(id) {
+                    Some(reason) => tracing::warn!(
+                        "Message [{}] is unreadable, so context resolution skipped it: {}", id, reason
+                    ),
+                    None => tracing::warn!("Message [{}] not found during context resolution", id),
+                }
             }
             msg
         }).collect()
@@ -584,7 +594,28 @@ impl Store {
             let meta = Some(synth_chat_meta(&sl));
             install_ref(&mut inner, Ref { id, head: sl.head, meta }, ts);
         } else if obj.get("msg").is_some() {
-            let ml: MessageLine = serde_json::from_value(obj)?;
+            let ml = match MessageLine::deserialize(&obj) {
+                Ok(ml) => ml,
+                Err(e) => {
+                    let first_unreadable_block = obj["content"].as_array().and_then(|blocks| {
+                        blocks.iter().enumerate().find_map(|(index, block)| {
+                            ContentBlock::deserialize(block).err().map(|block_error| (index, block_error))
+                        })
+                    });
+                    let reason = match first_unreadable_block {
+                        Some((index, block_error)) => format!("block {index}: {block_error}"),
+                        None => e.to_string(),
+                    };
+                    let error = eyre::eyre!(
+                        "message [{}] is unreadable, so it was skipped: {reason}",
+                        obj["msg"].as_str().unwrap_or("?")
+                    );
+                    if let Some(id) = obj["msg"].as_str() {
+                        inner.unreadable_messages.insert(MessageId::new(id), reason);
+                    }
+                    return Err(error);
+                }
+            };
             if let Some(ts) = ml.ts {
                 keep_earliest(&mut inner.message_inserted, ml.msg.clone(), ts);
             }

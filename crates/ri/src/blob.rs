@@ -10,7 +10,7 @@
 //! so the filesystem is the index.** There is no in-memory map, no
 //! per-family bookkeeping -- `get(hash)` is a single `read` of one file,
 //! `contains` is an `exists`, dedup is automatic (identical bytes hash to
-//! the same name, so they are one file forever). A `ContentBlock::Blob`
+//! the same name, so they are one file forever). A `BlockKind::Blob`
 //! carries only the pure content address `{media_type, hash, name?, size}`
 //! and never the bytes.
 //!
