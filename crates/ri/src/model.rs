@@ -217,6 +217,24 @@ pub enum BlockKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<serde_json::Value>,
     },
+    /// A call the API ran on its own side within the reply, such as a web
+    /// search, or that call's result. The model asked for it, the API ran
+    /// it, and no harness answers it. A call and its result may be one
+    /// block or two, as the API sent them.
+    ServerCall {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<serde_json::Value>,
+        #[serde(default)]
+        is_error: bool,
+    },
+    /// A block of a type its provider does not read, kept exactly as the API
+    /// sent it. Only that API can take it back.
+    UnparsedBlock {
+        original_json: serde_json::Value,
+    },
 }
 
 impl From<BlockKind> for ContentBlock {
@@ -360,7 +378,64 @@ impl ContentBlock {
                 let body = if names.is_empty() { "(none)".to_string() } else { names.join(", ") };
                 format!("{tag}{}", truncate_with_ellipsis(&body, SUMMARY_WIDTH - tag.len()))
             }
+            BlockKind::ServerCall { name, input, output, is_error } => {
+                let tag = match (output, is_error) {
+                    (_, true) => format!("[server error: {name}] "),
+                    (Some(_), false) => format!("[server result: {name}] "),
+                    (None, false) => format!("[server call: {name}] "),
+                };
+                let shown = output.as_ref().or(input.as_ref()).map(|v| v.to_string()).unwrap_or_default();
+                let body = truncate_with_ellipsis(&shown, SUMMARY_WIDTH.saturating_sub(tag.len()));
+                format!("{tag}{body}")
+            }
+            BlockKind::UnparsedBlock { original_json } => {
+                let block_type = original_json.get("type").and_then(|t| t.as_str()).unwrap_or("untyped");
+                format!("[unparsed {block_type} block]")
+            }
         }
+    }
+}
+
+/// The text of `blocks`, one string per run of adjacent text blocks, each
+/// run's texts joined with nothing between them. A provider can split one
+/// answer into many adjacent text blocks, so a reader of text reads runs.
+pub fn text_runs(blocks: &[ContentBlock]) -> Vec<String> {
+    let mut runs: Vec<String> = Vec::new();
+    let mut run_open = false;
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Text { text } => {
+                if run_open {
+                    runs.last_mut().expect("an open run has a string").push_str(text);
+                } else {
+                    runs.push(text.clone());
+                    run_open = true;
+                }
+            }
+            _ => run_open = false,
+        }
+    }
+    runs
+}
+
+/// A copy of `value` with every string longer than `max_chars` characters
+/// cut to that length and marked with its full length. For showing API data
+/// such as a fetched web page where its whole size does not fit.
+pub fn shorten_long_strings(value: &serde_json::Value, max_chars: usize) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => match s.char_indices().nth(max_chars) {
+            None => value.clone(),
+            Some((cut, _)) => {
+                let total = s.chars().count();
+                Value::String(format!("{}... [shortened from {total} characters]", &s[..cut]))
+            }
+        },
+        Value::Array(items) => Value::Array(items.iter().map(|v| shorten_long_strings(v, max_chars)).collect()),
+        Value::Object(fields) => Value::Object(
+            fields.iter().map(|(k, v)| (k.clone(), shorten_long_strings(v, max_chars))).collect(),
+        ),
+        other => other.clone(),
     }
 }
 
@@ -412,6 +487,20 @@ fn display_block(out: &mut String, block: &ContentBlock) {
                 out.push_str(&format!("details: {}\n", serde_json::to_string_pretty(d).unwrap_or_default()));
             }
         }
+        BlockKind::ServerCall { name, input, output, is_error } => {
+            let label = if *is_error { "server_error" } else { "server_call" };
+            out.push_str(&format!("--- {label}: {name} ---\n"));
+            for (part, value) in [("input", input), ("output", output)] {
+                if let Some(value) = value {
+                    let shown = shorten_long_strings(value, MAX_SHOWN_SERVER_STRING_CHARS);
+                    out.push_str(&format!("{part}: {}\n", serde_json::to_string_pretty(&shown).unwrap_or_default()));
+                }
+            }
+        }
+        BlockKind::UnparsedBlock { original_json } => {
+            let block_type = original_json.get("type").and_then(|t| t.as_str()).unwrap_or("untyped");
+            out.push_str(&format!("--- unparsed {block_type} block ({}) ---\n", format_byte_size(original_json.to_string().len() as u64)));
+        }
     }
     match &block.meta {
         None => {}
@@ -450,6 +539,10 @@ fn describe_facet_value(value: &serde_json::Value) -> String {
 }
 
 const MAX_SHOWN_FACET_VALUE_CHARS: usize = 160;
+
+/// A server call's input and output show in full except for long strings,
+/// such as the text of a fetched page.
+const MAX_SHOWN_SERVER_STRING_CHARS: usize = 500;
 
 fn format_byte_size(bytes: u64) -> String {
     if bytes < 1024 {
@@ -677,7 +770,13 @@ impl HasMeta for Ref {
 
 // -- Supporting types --
 
-/// Token usage from a single LLM call.
+/// Token usage from one turn.
+///
+/// A turn is usually one request. When the API pauses a turn and the
+/// provider continues it with further requests, the turn's usage is one
+/// record: the input and cache counts are those of the last request's
+/// prompt, which holds every earlier request's prompt and output, and the
+/// output count is the sum over every request.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(default)]
@@ -691,6 +790,25 @@ pub struct Usage {
     /// Raw provider-specific usage data for debug display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extras: Option<serde_json::Value>,
+}
+
+/// Why the model stopped producing a reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The model finished its turn, possibly with tool calls for the harness
+    /// to run.
+    EndTurn,
+    /// The reply ended while the API had a long turn paused, so the reply is
+    /// the turn as far as it went. A provider that continues paused turns
+    /// reports this only when it stopped continuing.
+    PauseTurn,
+    /// The reply reached the output token limit and is cut off.
+    MaxTokens,
+    /// The model or the API declined to answer.
+    Refusal,
+    /// A reason this version does not know; the API's own word is kept.
+    Unrecognized(String),
 }
 
 /// Build the body shared by all type-prefixed object IDs: `{YYMM}_{12 hex}`.
@@ -710,15 +828,32 @@ fn gen_obj_body() -> String {
 /// prefix length from this budget so the total stays consistent.
 const SUMMARY_WIDTH: usize = 150;
 
+/// Summarize a message's blocks within `budget` characters. A run of
+/// adjacent text blocks summarizes as one text, because a provider can split
+/// one answer into many adjacent text blocks.
 fn summarize_blocks(blocks: &[ContentBlock], budget: usize) -> String {
-    if blocks.len() == 1 {
-        return truncate_with_ellipsis(&blocks[0].summarize(), budget);
+    let mut summaries: Vec<String> = Vec::new();
+    let mut text_run: Option<String> = None;
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Text { text } => text_run.get_or_insert_with(String::new).push_str(text),
+            _ => {
+                if let Some(run) = text_run.take() {
+                    summaries.push(truncate_with_ellipsis(&run, SUMMARY_WIDTH));
+                }
+                summaries.push(block.summarize());
+            }
+        }
     }
-    let separator_cost = (blocks.len() - 1) * 3;
-    let per_block = budget.saturating_sub(separator_cost) / blocks.len();
-    let parts: Vec<String> = blocks.iter().map(|b| {
-        truncate_with_ellipsis(&b.summarize(), per_block)
-    }).collect();
+    if let Some(run) = text_run {
+        summaries.push(truncate_with_ellipsis(&run, SUMMARY_WIDTH));
+    }
+    if summaries.len() == 1 {
+        return truncate_with_ellipsis(&summaries[0], budget);
+    }
+    let separator_cost = (summaries.len() - 1) * 3;
+    let per_block = budget.saturating_sub(separator_cost) / summaries.len();
+    let parts: Vec<String> = summaries.iter().map(|s| truncate_with_ellipsis(s, per_block)).collect();
     parts.join(" | ")
 }
 
@@ -781,5 +916,30 @@ mod tests {
         for unreadable in [json!({"type": "future_type", "data": 1}), json!({"type": "text"}), json!({"type": "text", "text": 42})] {
             assert!(serde_json::from_value::<ContentBlock>(unreadable.clone()).is_err(), "{unreadable} parsed");
         }
+
+        let call: ContentBlock = BlockKind::ServerCall { name: "web_search".into(), input: Some(json!({"query": "q"})), output: None, is_error: false }.into();
+        assert_eq!(serde_json::to_string(&call).unwrap(), r#"{"type":"server_call","name":"web_search","input":{"query":"q"},"is_error":false}"#);
+        let unparsed: ContentBlock = BlockKind::UnparsedBlock { original_json: json!({"type": "future_type"}) }.into();
+        assert_eq!(serde_json::to_string(&unparsed).unwrap(), r#"{"type":"unparsed_block","original_json":{"type":"future_type"}}"#);
+        assert_eq!(serde_json::to_value(StopReason::Unrecognized("x".into())).unwrap(), json!({"unrecognized": "x"}));
+    }
+
+    #[test]
+    fn answer_split_around_citations_with_a_fetched_page() {
+        let page = "word ".repeat(400);
+        let message = Message::new(Role::Assistant, vec![
+            BlockKind::ServerCall { name: "web_fetch".into(), input: Some(json!({"url": "u"})), output: Some(json!({"text": page})), is_error: false }.into(),
+            ContentBlock::text("Rust is "),
+            ContentBlock::text("a language"),
+            ContentBlock::text("."),
+            BlockKind::ServerCall { name: "web_search".into(), input: Some(json!({"query": "q"})), output: None, is_error: false }.into(),
+            ContentBlock::text("See above."),
+        ], None);
+        assert_eq!(text_runs(&message.content), vec!["Rust is a language.", "See above."]);
+        let summary = message.summarize();
+        assert!(summary.contains(" | Rust is a language. | "), "{summary}");
+        let display = message.display();
+        assert!(display.contains("[shortened from 2000 characters]"), "{display}");
+        assert!(display.len() < 1000, "{display}");
     }
 }

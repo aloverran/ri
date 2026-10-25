@@ -172,7 +172,9 @@ impl Blobs {
 }
 
 /// Hash bytes to a lowercase sha256 hex `BlobHash`.
-fn hash_bytes(bytes: &[u8]) -> BlobHash {
+/// The address `Blobs::put` gives these bytes, computed without touching
+/// the store.
+pub fn hash_bytes(bytes: &[u8]) -> BlobHash {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     BlobHash(format!("{:x}", hasher.finalize()))

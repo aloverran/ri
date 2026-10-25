@@ -120,25 +120,31 @@ pub struct SseEvent {
     pub data: String,
 }
 
+/// Splits a response body into SSE events. It takes the body's bytes as
+/// the network delivers them, so a chunk may end inside a `\r\n` pair or
+/// inside a multi-byte character; it decodes an event only once the blank
+/// line that ends it has arrived.
 pub struct SseParser {
-    buffer: String,
+    unnormalized: Vec<u8>,
+    buffer: Vec<u8>,
 }
 
 impl SseParser {
     pub fn new() -> Self {
-        Self { buffer: String::new() }
+        Self { unnormalized: Vec::new(), buffer: Vec::new() }
     }
 
-    pub fn feed(&mut self, chunk: &str) -> Vec<SseEvent> {
-        // Normalize line endings
-        self.buffer.push_str(&chunk.replace("\r\n", "\n"));
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        self.unnormalized.extend_from_slice(chunk);
+        let held_back = usize::from(self.unnormalized.last() == Some(&b'\r'));
+        let ready = self.unnormalized.len() - held_back;
+        let ready_bytes: Vec<u8> = self.unnormalized.drain(..ready).collect();
+        append_with_lf_line_endings(&mut self.buffer, &ready_bytes);
 
         let mut events = Vec::new();
-        while let Some(pos) = self.buffer.find("\n\n") {
-            let block = self.buffer[..pos].to_string();
-            self.buffer = self.buffer[pos + 2..].to_string();
-
-            if let Some(event) = parse_block(&block) {
+        while let Some(pos) = self.buffer.windows(2).position(|w| w == b"\n\n") {
+            let block: Vec<u8> = self.buffer.drain(..pos + 2).collect();
+            if let Some(event) = parse_block(&String::from_utf8_lossy(&block[..pos])) {
                 events.push(event);
             }
         }
@@ -146,15 +152,25 @@ impl SseParser {
     }
 
     pub fn flush(&mut self) -> Vec<SseEvent> {
-        if self.buffer.trim().is_empty() {
-            self.buffer.clear();
+        let rest = std::mem::take(&mut self.unnormalized);
+        append_with_lf_line_endings(&mut self.buffer, &rest);
+        let block = std::mem::take(&mut self.buffer);
+        let block = String::from_utf8_lossy(&block);
+        if block.trim().is_empty() {
             return Vec::new();
         }
-        let block = std::mem::take(&mut self.buffer);
-        match parse_block(&block) {
-            Some(event) => vec![event],
-            None => Vec::new(),
+        parse_block(&block).into_iter().collect()
+    }
+}
+
+fn append_with_lf_line_endings(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            i += 1;
         }
+        buffer.push(bytes[i]);
+        i += 1;
     }
 }
 
@@ -175,17 +191,41 @@ pub fn drive_sse_stream(
     mut interpreter: impl SseInterpreter + 'static,
 ) -> impl futures::Stream<Item = Result<StreamEvent, ApiError>> + Send {
     async_stream::stream! {
+        let events = parse_sse_events(bytes);
+        tokio::pin!(events);
+        while let Some(sse) = events.next().await {
+            match sse {
+                Ok(sse) => {
+                    for event in interpreter.interpret(&sse) {
+                        yield event;
+                    }
+                }
+                Err(e) => {
+                    yield Err(e);
+                    return;
+                }
+            }
+        }
+        for event in interpreter.finish() {
+            yield event;
+        }
+    }
+}
+
+/// The SSE events of one response body, in order. A transport failure ends
+/// the stream with its classified error.
+pub fn parse_sse_events(
+    bytes: impl futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+) -> impl futures::Stream<Item = Result<SseEvent, ApiError>> + Send {
+    async_stream::stream! {
         let mut parser = SseParser::new();
         tokio::pin!(bytes);
 
         while let Some(chunk) = bytes.next().await {
             match chunk {
                 Ok(data) => {
-                    let text = String::from_utf8_lossy(&data);
-                    for sse in parser.feed(&text) {
-                        for event in interpreter.interpret(&sse) {
-                            yield event;
-                        }
+                    for sse in parser.feed(&data) {
+                        yield Ok(sse);
                     }
                 }
                 Err(e) => {
@@ -196,12 +236,7 @@ pub fn drive_sse_stream(
         }
 
         for sse in parser.flush() {
-            for event in interpreter.interpret(&sse) {
-                yield event;
-            }
-        }
-        for event in interpreter.finish() {
-            yield event;
+            yield Ok(sse);
         }
     }
 }
@@ -239,7 +274,7 @@ mod tests {
     #[test]
     fn anthropic_style() {
         let mut p = SseParser::new();
-        let events = p.feed("event: message_start\ndata: {\"type\":\"message\"}\n\n");
+        let events = p.feed(b"event: message_start\ndata: {\"type\":\"message\"}\n\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "message_start");
         assert_eq!(events[0].data, "{\"type\":\"message\"}");
@@ -248,7 +283,7 @@ mod tests {
     #[test]
     fn gemini_style() {
         let mut p = SseParser::new();
-        let events = p.feed("data: {\"candidates\":[{}]}\n\n");
+        let events = p.feed(b"data: {\"candidates\":[{}]}\n\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "");
         assert_eq!(events[0].data, "{\"candidates\":[{}]}");
@@ -257,9 +292,9 @@ mod tests {
     #[test]
     fn partial_chunks() {
         let mut p = SseParser::new();
-        assert!(p.feed("event: ping\n").is_empty());
-        assert!(p.feed("data: {}\n").is_empty());
-        let events = p.feed("\n");
+        assert!(p.feed(b"event: ping\n").is_empty());
+        assert!(p.feed(b"data: {}\n").is_empty());
+        let events = p.feed(b"\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "ping");
     }
@@ -267,15 +302,28 @@ mod tests {
     #[test]
     fn multi_data_lines() {
         let mut p = SseParser::new();
-        let events = p.feed("data: line1\ndata: line2\n\n");
+        let events = p.feed(b"data: line1\ndata: line2\n\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "line1\nline2");
     }
 
     #[test]
+    fn gemini_stream_split_inside_a_separator_and_a_character() {
+        let body = "data: {\"text\":\"caf\u{e9} \u{1f980}\"}\r\n\r\ndata: {\"n\":2}\r\n\r\n".as_bytes();
+        for split in 0..=body.len() {
+            let mut p = SseParser::new();
+            let mut events = p.feed(&body[..split]);
+            events.extend(p.feed(&body[split..]));
+            events.extend(p.flush());
+            let data: Vec<&str> = events.iter().map(|e| e.data.as_str()).collect();
+            assert_eq!(data, ["{\"text\":\"caf\u{e9} \u{1f980}\"}", "{\"n\":2}"], "split at byte {split}");
+        }
+    }
+
+    #[test]
     fn crlf_handling() {
         let mut p = SseParser::new();
-        let events = p.feed("event: test\r\ndata: ok\r\n\r\n");
+        let events = p.feed(b"event: test\r\ndata: ok\r\n\r\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "test");
     }

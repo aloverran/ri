@@ -1768,19 +1768,12 @@ fn latest_output_preview(messages: &[Message]) -> String {
     let Some(msg) = messages.iter().rev().find(|m| m.role == Role::Assistant) else {
         return "(no output yet)".to_string();
     };
-    let mut text = String::new();
     for block in &msg.content {
-        match &block.kind {
-            BlockKind::Text { text: t } => {
-                if !text.is_empty() { text.push(' '); }
-                text.push_str(t);
-            }
-            BlockKind::Error { message, .. } => {
-                return format!("error: {}", truncate(message, 280));
-            }
-            _ => {}
+        if let BlockKind::Error { message, .. } = &block.kind {
+            return format!("error: {}", truncate(message, 280));
         }
     }
+    let text = ri::text_runs(&msg.content).join(" ");
     let trimmed = text.trim();
     if trimmed.is_empty() {
         "(last turn produced no text)".to_string()

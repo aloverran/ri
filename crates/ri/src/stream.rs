@@ -6,14 +6,15 @@
 //! builds from what the API sent. The `StreamAccumulator` collects the
 //! finished blocks into a `Reply`.
 
-use crate::model::{ContentBlock, Usage};
+use crate::model::{ContentBlock, StopReason, Usage};
 use crate::provider::Deviation;
 
 /// Normalized event emitted by LLM providers during response streaming.
 ///
 /// A provider streams one block at a time: a Start event, its deltas, then
 /// the `BlockEnd` that closes it. A block that arrives whole has only its
-/// `BlockEnd`.
+/// `BlockEnd`. A provider sends `StopReason` once, after the reply's last
+/// block.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     TextStart,
@@ -29,6 +30,7 @@ pub enum StreamEvent {
     /// event, and the changes the API reported as they arrive.
     Deviation(Deviation),
     Usage(Usage),
+    StopReason(StopReason),
     Done,
     Error(String),
 }

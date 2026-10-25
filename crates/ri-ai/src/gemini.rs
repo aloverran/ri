@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
+use base64::Engine;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -17,7 +18,7 @@ use tokio::sync::Mutex;
 use ri::{
     ApiError, AuthMethod, BlobHash, BlockKind, ContentBlock, Deviation, DeviationKind, DropReason,
     EventStream, Facet, HasMeta, LlmProvider, Message, Model, ModelCost, RequestOptions, Role, Side,
-    StreamEvent, ThinkingLevel, Usage,
+    StopReason, StreamEvent, ThinkingLevel, Usage,
 };
 use crate::sse::{self, SseEvent, SseInterpreter};
 use crate::gemini_auth;
@@ -314,7 +315,48 @@ impl LlmProvider for GeminiProvider {
         let made_before_sending = futures::stream::iter(
             deviations.into_iter().map(|d| Ok(StreamEvent::Deviation(d))),
         );
-        Ok(Box::pin(made_before_sending.chain(sse::drive_sse_stream(bytes, GeminiState::new(&opts.model.id)))))
+        let state = GeminiState::new(&opts.model.id);
+        Ok(Box::pin(made_before_sending.chain(stream_storing_media(bytes, state, opts.blobs.clone()))))
+    }
+}
+
+/// The events of one Gemini response. Media the model wrote is stored in the
+/// blob store before the block that names it goes out, so a stored reply
+/// never names bytes the store lacks. A failed write leaves the block
+/// naming a missing blob, which later requests send as a placeholder.
+fn stream_storing_media(
+    bytes: impl futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send + 'static,
+    mut state: GeminiState,
+    blobs: std::sync::Arc<ri::Blobs>,
+) -> impl futures::Stream<Item = Result<StreamEvent, ApiError>> + Send {
+    async_stream::stream! {
+        let events = sse::parse_sse_events(bytes);
+        tokio::pin!(events);
+        while let Some(sse) = events.next().await {
+            let sse = match sse {
+                Ok(sse) => sse,
+                Err(e) => {
+                    yield Err(e);
+                    return;
+                }
+            };
+            let interpreted = state.interpret_sse(&sse);
+            for media in std::mem::take(&mut state.media_to_store) {
+                let blobs = blobs.clone();
+                let size = media.len();
+                match tokio::task::spawn_blocking(move || blobs.put(&media)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::warn!("ri could not store [{}] bytes of media from Gemini, so the reply names a missing blob: {}", size, e),
+                    Err(e) => tracing::warn!("ri could not store [{}] bytes of media from Gemini, so the reply names a missing blob: {}", size, e),
+                }
+            }
+            for event in interpreted {
+                yield event;
+            }
+        }
+        for event in state.finish() {
+            yield event;
+        }
     }
 }
 
@@ -625,7 +667,7 @@ fn build_api_key_body(
     resolved: &media::ResolvedMap,
     deviations: &mut Vec<Deviation>,
 ) -> Value {
-    let contents = build_contents(&opts.messages, &opts.model.id, resolved, deviations);
+    let contents = build_contents(&opts.messages, &opts.model.id, GeminiVariant::ApiKey, resolved, deviations);
 
     let mut generation_config = json!({});
     if let Some(max_tokens) = opts.max_tokens {
@@ -645,7 +687,16 @@ fn build_api_key_body(
         body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
     }
 
-    let declared = ri::declared_tools(&opts.messages);
+    declare_tools(&mut body, GeminiVariant::ApiKey, &opts.messages);
+    body
+}
+
+/// Declare the context's client tools and the variant's server tools on a
+/// `GenerateContentRequest`. Gemini runs server tools beside client
+/// functions only when the request asks it to return their parts.
+fn declare_tools(request: &mut Value, variant: GeminiVariant, messages: &[Message]) {
+    let mut tools: Vec<Value> = Vec::new();
+    let declared = ri::declared_tools(messages);
     if !declared.is_empty() {
         let declarations: Vec<Value> = declared.iter().map(|t| {
             json!({
@@ -654,12 +705,31 @@ fn build_api_key_body(
                 "parameters": t.parameters,
             })
         }).collect();
-        body["tools"] = json!([{ "functionDeclarations": declarations }]);
-    } else if opts.native_tools {
-        body["tools"] = native_gemini_tools();
+        tools.push(json!({ "functionDeclarations": declarations }));
     }
+    let server_tools = server_tools(variant);
+    if !server_tools.is_empty() {
+        request["toolConfig"] = json!({ "includeServerSideToolInvocations": true });
+    }
+    tools.extend(server_tools);
+    if !tools.is_empty() {
+        request["tools"] = Value::Array(tools);
+    }
+}
 
-    body
+/// The tools Gemini runs on its own side that a request on this variant
+/// declares: search, code execution, and URL reading on the public API,
+/// accepted by every model of its catalog. ri has no credentials to measure
+/// them on Cloud Code Assist and Antigravity, so those declare none.
+fn server_tools(variant: GeminiVariant) -> Vec<Value> {
+    match variant {
+        GeminiVariant::ApiKey => vec![
+            json!({ "googleSearch": {} }),
+            json!({ "codeExecution": {} }),
+            json!({ "urlContext": {} }),
+        ],
+        GeminiVariant::Cli | GeminiVariant::Antigravity => Vec::new(),
+    }
 }
 
 fn build_cloud_body(
@@ -669,7 +739,7 @@ fn build_cloud_body(
     resolved: &media::ResolvedMap,
     deviations: &mut Vec<Deviation>,
 ) -> Value {
-    let contents = build_contents(&opts.messages, &opts.model.id, resolved, deviations);
+    let contents = build_contents(&opts.messages, &opts.model.id, variant, resolved, deviations);
 
     let mut generation_config = json!({});
     if let Some(max_tokens) = opts.max_tokens {
@@ -691,19 +761,7 @@ fn build_cloud_body(
 
     request["generationConfig"] = generation_config;
 
-    let declared = ri::declared_tools(&opts.messages);
-    if !declared.is_empty() {
-        let declarations: Vec<Value> = declared.iter().map(|t| {
-            json!({
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters,
-            })
-        }).collect();
-        request["tools"] = json!([{ "functionDeclarations": declarations }]);
-    } else if opts.native_tools {
-        request["tools"] = native_gemini_tools();
-    }
+    declare_tools(&mut request, variant, &opts.messages);
 
     let mut body = json!({
         "project": project_id,
@@ -737,50 +795,38 @@ fn build_cloud_body(
 fn build_contents(
     messages: &[Message],
     model_id: &str,
+    variant: GeminiVariant,
     resolved: &media::ResolvedMap,
     deviations: &mut Vec<Deviation>,
 ) -> Vec<Value> {
     let requires_signature = !is_gemini2(model_id);
     let leading_system = projection::split_leading_system(messages).0.len();
 
-    // Each block's Gemini facet, read once for both passes below.
+    // Each block's Gemini facet, read once for every pass below.
     let facets: Vec<Vec<Option<GeminiBlockFacet>>> = messages.iter()
         .map(|m| m.content.iter().enumerate()
             .map(|(block_index, block)| projection::read_facet::<GeminiBlockFacet>(block, &m.id, block_index))
             .collect())
         .collect();
 
-    // The set of tool calls sent as native Gemini protocol (functionCall +
-    // functionResponse). A pair qualifies only when both halves are present and,
-    // on a model that validates `thoughtSignature`, the first such call in its
-    // message carries one. A call produced by another model never has a
-    // Gemini signature, so its message -- and the results -- fall to the read-only
-    // text path; Gemini 2.5 imposes no signature requirement and keeps receiving
-    // its own calls natively.
-    // One set governs both the call and the result so they never disagree --
-    // otherwise the model is handed a functionResponse for a call it never sees.
-    let complete = ri::complete_tool_pairs(messages);
-    let complete = &complete;
-    let native: HashSet<&str> = messages.iter().zip(&facets)
-        .flat_map(|(m, message_facets)| {
-            let mut calls_with_results = m.content.iter().zip(message_facets)
-                .filter_map(move |(b, facet)| match &b.kind {
-                    BlockKind::ToolUse { id, .. } if complete.contains(id.as_str()) => Some((id.as_str(), facet)),
-                    _ => None,
-                })
-                .peekable();
-            let first_is_signed = calls_with_results.peek()
-                .is_some_and(|(_, facet)| facet.as_ref().is_some_and(|f| f.thought_signature.is_some()));
-            let goes_natively = !requires_signature || first_is_signed;
-            calls_with_results.filter(move |_| goes_natively).map(|(id, _)| id)
-        })
-        .collect();
-
-    let mut tool_names: HashMap<String, String> = HashMap::new();
-    for msg in messages {
-        for block in &msg.content {
+    // Every call with its result goes as a native functionCall and
+    // functionResponse, whichever model made it, so one set governs both
+    // halves and the model is never handed a result for a call it does not
+    // see. Antigravity fails on calls in history, so there every call and
+    // result goes as text.
+    let native: HashSet<&str> = match variant {
+        GeminiVariant::Antigravity => HashSet::new(),
+        GeminiVariant::Cli | GeminiVariant::ApiKey => ri::complete_tool_pairs(messages),
+    };
+    let mut tool_names: HashMap<&str, &str> = HashMap::new();
+    let mut ids_generated_by_ri: HashSet<&str> = HashSet::new();
+    for (msg, message_facets) in messages.iter().zip(&facets) {
+        for (block, facet) in msg.content.iter().zip(message_facets) {
             if let BlockKind::ToolUse { id, name, .. } = &block.kind {
-                tool_names.insert(id.clone(), name.clone());
+                tool_names.insert(id, name);
+                if facet.as_ref().is_some_and(|f| f.id_generated_by_ri) {
+                    ids_generated_by_ri.insert(id);
+                }
             }
         }
     }
@@ -811,8 +857,9 @@ fn build_contents(
             continue;
         }
 
-        let filtered: Vec<(usize, &ContentBlock)> = msg.content.iter()
-            .enumerate()
+        let blocks = projection::join_foreign_text_runs::<GeminiBlockFacet>(msg);
+        let filtered: Vec<(usize, &ContentBlock)> = blocks.iter()
+            .map(|(b, block)| (*b, block.as_ref()))
             .filter(|(_, c)| !matches!(c.kind, BlockKind::Error { .. }))
             .collect();
 
@@ -833,10 +880,10 @@ fn build_contents(
                 if let BlockKind::ToolResult { tool_use_id, content, is_error, .. } = &c.kind {
                     if native.contains(tool_use_id.as_str()) {
                         let tool_name = tool_names.get(tool_use_id.as_str())
-                            .cloned()
+                            .copied()
                             .unwrap_or_else(|| {
                                 tracing::warn!("No tool name found for tool_use_id [{}]", tool_use_id);
-                                "unknown".to_string()
+                                "unknown"
                             });
                         // as_text_or_placeholder so a Blob yields descriptive text
                         // in the functionResponse, not an empty string.
@@ -849,9 +896,11 @@ fn build_contents(
                         } else {
                             json!({ "output": output_text })
                         };
-                        parts.push(json!({
-                            "functionResponse": { "name": tool_name, "response": response }
-                        }));
+                        let mut function_response = json!({ "name": tool_name, "response": response });
+                        if !ids_generated_by_ri.contains(tool_use_id.as_str()) {
+                            function_response["id"] = json!(tool_use_id);
+                        }
+                        parts.push(json!({ "functionResponse": function_response }));
                     } else {
                         deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ToolResultDemotedToText });
                         if let Some(t) = c.tool_as_text() {
@@ -889,14 +938,15 @@ fn build_contents(
         };
 
         // Blocks that keep this message's role accumulate in `parts`. Anything
-        // that can't go as this model's own protocol -- a foreign tool
-        // call, or thinking from another model -- accumulates in `demoted_parts`
-        // and is emitted as a trailing user Content (after this message's prose;
-        // any intra-message interleaving is flattened), so the model reads it as
-        // an external observation rather than its own behavior to imitate. (A
-        // demotion left in the model turn is few-shot bait: Gemini echoes the
-        // text shape, emitting phantom non-executing "tool calls" or literal
-        // `[thinking: ...]` prose in place of native thought.)
+        // that can't go as this model's own protocol -- thinking from another
+        // model, or a server call that cannot go back natively -- accumulates
+        // in `demoted_parts` and is emitted as a trailing user Content (after
+        // this message's prose; any intra-message interleaving is flattened),
+        // so the model reads it as an external observation rather than its own
+        // behavior to imitate. (A demotion left in the model turn is few-shot
+        // bait: Gemini echoes the text shape, emitting phantom non-executing
+        // "tool calls" or literal `[thinking: ...]` prose in place of native
+        // thought.)
         //
         // A `thoughtSignature` is bound to the part it arrived on. Gemini puts a
         // turn's signature on its first functionCall or on its final text part,
@@ -907,9 +957,11 @@ fn build_contents(
         // sibling part's signature carries them, and the turn's reasoning is
         // lost only when no emitted part carries one.
         let is_assistant_message = msg.role == Role::Assistant;
+        let server_parts_go_natively = server_parts_go_natively(msg, message_facets, model_id, variant);
         let mut parts: Vec<Value> = Vec::new();
         let mut demoted_parts: Vec<Value> = Vec::new();
         let mut unsent_thinking_blocks: Vec<usize> = Vec::new();
+        let mut is_first_call = true;
         for (b, block) in filtered {
             let facet = message_facets[b].as_ref();
             match &block.kind {
@@ -920,7 +972,7 @@ fn build_contents(
                     let facet = facet.filter(|_| is_assistant_message);
                     let signed = facet.is_some_and(|f| f.thought_signature.is_some());
                     if text.trim().is_empty() && !signed { continue; }
-                    parts.extend(build_part_for_request(block, facet, msg, b, deviations));
+                    parts.extend(build_part_for_request(block, facet, resolved, msg, b, deviations));
                 }
                 BlockKind::Thinking { thinking } => {
                     // Only this model's own signature goes back: a signature
@@ -929,7 +981,7 @@ fn build_contents(
                     // facet.
                     match facet.filter(|f| is_assistant_message && f.model == model_id) {
                         Some(own) if own.thought_signature.is_some() => {
-                            parts.extend(build_part_for_request(block, Some(own), msg, b, deviations));
+                            parts.extend(build_part_for_request(block, Some(own), resolved, msg, b, deviations));
                         }
                         Some(_) => unsent_thinking_blocks.push(b),
                         None => match projection::thinking_as_text(thinking) {
@@ -943,13 +995,16 @@ fn build_contents(
                 }
                 BlockKind::ToolUse { id, .. } => {
                     if native.contains(id.as_str()) {
-                        if let Some(mut part) = build_part_for_request(block, facet, msg, b, deviations) {
-                            // ri sends no `functionResponse.id`, so the call goes
-                            // without its id too, and Gemini pairs the two by
-                            // order, which it accepts.
-                            if let Some(call) = part.get_mut("functionCall").and_then(Value::as_object_mut) {
-                                call.remove("id");
+                        if let Some(mut part) = build_part_for_request(block, facet, resolved, msg, b, deviations) {
+                            // Gemini 3 validates a signature on the first
+                            // call of each step. A call made by another
+                            // model, or stored without its signature, takes
+                            // the value Gemini documents for calls it did
+                            // not sign.
+                            if is_first_call && requires_signature && part.get("thoughtSignature").is_none() {
+                                part["thoughtSignature"] = json!(UNSIGNED_CALL_SIGNATURE);
                             }
+                            is_first_call = false;
                             parts.push(part);
                         }
                     } else {
@@ -959,8 +1014,34 @@ fn build_contents(
                         }
                     }
                 }
+                BlockKind::ServerCall { name, input, output, is_error } => {
+                    let is_gemini_part = facet.is_some();
+                    let sent = (is_gemini_part && server_parts_go_natively)
+                        .then(|| build_part_for_request(block, facet, resolved, msg, b, deviations))
+                        .flatten();
+                    match sent {
+                        Some(part) => parts.push(part),
+                        None => {
+                            deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ServerCallDemotedToText });
+                            demoted_parts.push(json!({ "text": projection::server_call_as_text(name, input.as_ref(), output.as_ref(), *is_error) }));
+                        }
+                    }
+                }
+                BlockKind::UnparsedBlock { .. } => {
+                    match facet.filter(|_| is_assistant_message).and_then(|f| build_part_for_request(block, Some(f), resolved, msg, b, deviations)) {
+                        Some(part) => parts.push(part),
+                        None => deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::UnparsedBlockDropped }),
+                    }
+                }
                 BlockKind::ToolResult { .. } => {}
                 BlockKind::Blob { hash, .. } => {
+                    // Media the model wrote goes back as the part it was,
+                    // name included.
+                    let own_media = facet.filter(|_| is_assistant_message);
+                    if let Some(part) = own_media.and_then(|f| build_part_for_request(block, Some(f), resolved, msg, b, deviations)) {
+                        parts.push(part);
+                        continue;
+                    }
                     parts.push(match resolved.get(hash) {
                         Some(media::Resolved::Inline { media_type, b64 }) => {
                             json!({ "inlineData": { "mimeType": media_type, "data": b64 } })
@@ -978,12 +1059,12 @@ fn build_contents(
                         }
                     });
                 }
-                BlockKind::Error { .. } => {}
-                BlockKind::Tools { .. } => {}
+                BlockKind::Error { .. } | BlockKind::Tools { .. } => {}
             }
         }
 
-        if !parts.iter().any(|p| p.get("thoughtSignature").is_some()) {
+        let has_real_signature = parts.iter().any(|p| p.get("thoughtSignature").is_some_and(|s| s != UNSIGNED_CALL_SIGNATURE));
+        if !has_real_signature {
             for b in unsent_thinking_blocks {
                 deviations.push(Deviation { message: msg.id.clone(), block: Some(b), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent } });
             }
@@ -993,6 +1074,37 @@ fn build_contents(
     }
 
     contents
+}
+
+/// The `thoughtSignature` Gemini documents for a function call it did not
+/// sign, such as one made by another model.
+const UNSIGNED_CALL_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Whether the Gemini server parts of a message go back as the parts they
+/// were. Gemini loses the evidence of a turn whose server parts are not all
+/// present, so they go all together or not at all: in the model's own turn,
+/// to the model that wrote them, on the API that ran them, each call with
+/// its result, and each in a shape `build_part` rebuilds. Each part goes with the id and signature it arrived with;
+/// Gemini signs only some of them.
+fn server_parts_go_natively(msg: &Message, facets: &[Option<GeminiBlockFacet>], model_id: &str, variant: GeminiVariant) -> bool {
+    if variant != GeminiVariant::ApiKey || msg.role != Role::Assistant {
+        return false;
+    }
+    let mut call_ids: HashSet<&str> = HashSet::new();
+    let mut result_ids: HashSet<&str> = HashSet::new();
+    for (block, facet) in msg.content.iter().zip(facets) {
+        let (BlockKind::ServerCall { input, output, .. }, Some(facet)) = (&block.kind, facet) else { continue };
+        let Some(id) = facet.id.as_deref() else { return false };
+        if facet.model != model_id {
+            return false;
+        }
+        match (input, output) {
+            (Some(_), None) => call_ids.insert(id),
+            (None, Some(_)) => result_ids.insert(id),
+            _ => return false,
+        };
+    }
+    call_ids == result_ids
 }
 
 /// Append `parts` to `contents` under `role`, merging into the trailing Content
@@ -1018,11 +1130,12 @@ fn push_parts(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
 fn build_part_for_request(
     block: &ContentBlock,
     facet: Option<&GeminiBlockFacet>,
+    resolved: &media::ResolvedMap,
     msg: &Message,
     block_index: usize,
     deviations: &mut Vec<Deviation>,
 ) -> Option<Value> {
-    let part = build_part(&block.kind, facet)?;
+    let part = build_part(&block.kind, facet, resolved)?;
     if facet.is_some_and(|f| f.rebuild_difference.is_some()) {
         deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::BlockChangedByRebuild });
     }
@@ -1031,15 +1144,6 @@ fn build_part_for_request(
 
 fn is_gemini2(model_id: &str) -> bool {
     model_id.starts_with("gemini-2")
-}
-
-/// Provider-native tools (search grounding and sandboxed code execution)
-/// enabled when `native_tools` is set and no function-calling tools are present.
-fn native_gemini_tools() -> Value {
-    json!([
-        { "google_search": {} },
-        { "code_execution": {} },
-    ])
 }
 
 fn build_thinking_config(level: ThinkingLevel, model: &Model) -> Option<Value> {
@@ -1067,10 +1171,9 @@ fn build_thinking_config(level: ThinkingLevel, model: &Model) -> Option<Value> {
 
 /// What a Gemini part holds beyond ri's canonical kind: the fields the API
 /// needs back on a later turn, and the model that wrote the part. Every
-/// thinking block parsed from a finished part carries one, because projection
-/// keeps a model's own summaries home and sends every other model's as text.
-/// A text or call block carries one when its part was signed, when ri
-/// generated the call's id, or when its rebuild differed.
+/// thinking, server, media, and unparsed block parsed from a finished part
+/// carries one. A text or call block carries one when its part was signed,
+/// when ri generated the call's id, or when its rebuild differed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct GeminiBlockFacet {
     /// The model that served the reply, as the response's `modelVersion`
@@ -1079,6 +1182,9 @@ struct GeminiBlockFacet {
     /// The part's `thoughtSignature`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thought_signature: Option<String>,
+    /// The id of a server part, which pairs a call with its result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     /// The API sent the call without an id, so ri generated the block's id,
     /// which the rebuilt part leaves out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1089,63 +1195,119 @@ struct GeminiBlockFacet {
     rebuild_difference: Option<String>,
 }
 
+impl GeminiBlockFacet {
+    fn new(model: &str) -> Self {
+        Self { model: model.to_string(), thought_signature: None, id: None, id_generated_by_ri: false, rebuild_difference: None }
+    }
+}
+
 impl Facet for GeminiBlockFacet {
     const KEY: &'static str = "gemini-generate-content";
 }
 
-/// Read one finished Gemini part into ri's kind and the Gemini facet, or
-/// `None` for a part ri does not read. A text part is a run of streamed
-/// chunks merged into one. `call_number` counts the reply's function calls
-/// from 1; a call the API sent without an id, or with an empty one, gets the
-/// id `{name}_{call_number}`.
-///
-/// Code execution reads as fenced text, which its rebuild cannot match, so
-/// the rebuild check reports each such part.
-fn parse_part(part: &Value, served_model: &str, call_number: u64) -> Option<(BlockKind, Option<GeminiBlockFacet>)> {
-    let facet = GeminiBlockFacet {
-        model: served_model.to_string(),
-        thought_signature: part["thoughtSignature"].as_str().map(String::from),
-        id_generated_by_ri: false,
-        rebuild_difference: None,
-    };
+/// The `ServerCall` name of Gemini's code execution, whose parts
+/// (`executableCode`, `codeExecutionResult`) name no tool type.
+const CODE_EXECUTION: &str = "code_execution";
+
+/// One finished Gemini part read into ri's kind, the Gemini facet, and the
+/// media bytes the block names, which the caller stores.
+struct ParsedPart {
+    kind: BlockKind,
+    facet: Option<GeminiBlockFacet>,
+    media: Option<Vec<u8>>,
+}
+
+/// Read one finished Gemini part into ri's kind and the Gemini facet. A text
+/// part is a run of streamed chunks merged into one. A call the API sent
+/// without an id, or with an empty one, gets the id `{name}_{generated_id_suffix}`.
+/// A part of a type ri does not read, or media that is not base64, is kept
+/// whole as an `UnparsedBlock`.
+fn parse_part(part: &Value, served_model: &str, generated_id_suffix: &str) -> ParsedPart {
+    let mut facet = GeminiBlockFacet::new(served_model);
+    facet.thought_signature = part["thoughtSignature"].as_str().map(String::from);
     let signed = facet.thought_signature.is_some();
+    let without_id = |fields: &Value| -> Value {
+        let mut fields = fields.clone();
+        if let Some(fields) = fields.as_object_mut() { fields.remove("id"); }
+        fields
+    };
+    let parsed = |kind, facet| ParsedPart { kind, facet, media: None };
     if let Some(text) = part["text"].as_str() {
         if part["thought"].as_bool() == Some(true) {
-            return Some((BlockKind::Thinking { thinking: text.to_string() }, Some(facet)));
+            return parsed(BlockKind::Thinking { thinking: text.to_string() }, Some(facet));
         }
-        return Some((BlockKind::Text { text: text.to_string() }, signed.then_some(facet)));
+        return parsed(BlockKind::Text { text: text.to_string() }, signed.then_some(facet));
     }
     if let Some(call) = part.get("functionCall") {
         let name = call["name"].as_str().unwrap_or("").to_string();
         let (id, id_generated_by_ri) = match call["id"].as_str().filter(|id| !id.is_empty()) {
             Some(id) => (id.to_string(), false),
-            None => (format!("{name}_{call_number}"), true),
+            None => (format!("{name}_{generated_id_suffix}"), true),
         };
         let facet = Some(GeminiBlockFacet { id_generated_by_ri, ..facet })
             .filter(|f| f.thought_signature.is_some() || f.id_generated_by_ri);
-        return Some((BlockKind::ToolUse { id, name, input: call["args"].clone() }, facet));
+        return parsed(BlockKind::ToolUse { id, name, input: call["args"].clone() }, facet);
     }
-    if let Some(code) = part.get("executableCode") {
-        let language = code["language"].as_str().unwrap_or_default().to_lowercase();
-        let text = format_fenced_code_block(&language, code["code"].as_str().unwrap_or_default());
-        return Some((BlockKind::Text { text }, signed.then_some(facet)));
-    }
-    if let Some(result) = part.get("codeExecutionResult") {
-        let output = format_fenced_code_block("text", result["output"].as_str().unwrap_or_default());
-        let text = match result["outcome"].as_str().unwrap_or_default() {
-            "OUTCOME_OK" => output,
-            outcome => format!("Code execution ended with outcome [{outcome}]\n{output}"),
+    let server_part = [("toolCall", true), ("toolResponse", false), ("executableCode", true), ("codeExecutionResult", false)]
+        .into_iter()
+        .find_map(|(key, is_call)| part.get(key).map(|fields| (key, is_call, fields)));
+    if let Some((key, is_call, fields)) = server_part {
+        facet.id = fields["id"].as_str().map(String::from);
+        let kind = match key {
+            "toolCall" => BlockKind::ServerCall {
+                name: fields["toolType"].as_str().unwrap_or_default().to_string(),
+                input: fields.get("args").cloned(),
+                output: None,
+                is_error: false,
+            },
+            "toolResponse" => BlockKind::ServerCall {
+                name: fields["toolType"].as_str().unwrap_or_default().to_string(),
+                input: None,
+                output: fields.get("response").cloned(),
+                is_error: false,
+            },
+            _ => BlockKind::ServerCall {
+                name: CODE_EXECUTION.to_string(),
+                input: is_call.then(|| without_id(fields)),
+                output: (!is_call).then(|| without_id(fields)),
+                is_error: !is_call && fields["outcome"].as_str() != Some("OUTCOME_OK"),
+            },
         };
-        return Some((BlockKind::Text { text }, signed.then_some(facet)));
+        return parsed(kind, Some(facet));
     }
-    None
+    if let Some(media) = part.get("inlineData") {
+        let data = media["data"].as_str().unwrap_or_default();
+        match base64::engine::general_purpose::STANDARD.decode(data) {
+            Ok(bytes) => {
+                let kind = BlockKind::Blob {
+                    media_type: media["mimeType"].as_str().unwrap_or_default().to_string(),
+                    hash: ri::blob::hash_bytes(&bytes),
+                    name: media["displayName"].as_str().map(String::from),
+                    size: bytes.len() as u64,
+                };
+                return ParsedPart { kind, facet: Some(facet), media: Some(bytes) };
+            }
+            Err(e) => tracing::warn!("Gemini sent media whose data is not base64, so ri keeps the part whole: {}", e),
+        }
+    }
+    let original_json = part.clone();
+    facet.thought_signature = None;
+    parsed(BlockKind::UnparsedBlock { original_json }, Some(facet))
 }
 
-/// The Gemini part for a block of a kind the API sends, built from the kind
-/// and the Gemini facet, or `None` for a kind the API never sends.
-/// Projection builds what it sends from this form, and the rebuild check
-/// compares it with what the API sent, so the two cannot drift apart.
-fn build_part(kind: &BlockKind, facet: Option<&GeminiBlockFacet>) -> Option<Value> {
+/// The Gemini part for a block of a kind the API sends, built from the kind,
+/// the Gemini facet, and the request's resolved media, or `None` for a kind
+/// the API never sends or media that is not inline. Projection builds what
+/// it sends from this form, and the rebuild check compares it with what the
+/// API sent, so the two cannot drift apart.
+fn build_part(kind: &BlockKind, facet: Option<&GeminiBlockFacet>, resolved: &media::ResolvedMap) -> Option<Value> {
+    let with_id = |fields: &Value| -> Value {
+        let mut fields = fields.clone();
+        if let (Some(fields), Some(id)) = (fields.as_object_mut(), facet.and_then(|f| f.id.as_ref())) {
+            fields.insert("id".into(), json!(id));
+        }
+        fields
+    };
     let mut part = match kind {
         BlockKind::Text { text } => json!({ "text": text }),
         BlockKind::Thinking { thinking } => json!({ "text": thinking, "thought": true }),
@@ -1156,18 +1318,28 @@ fn build_part(kind: &BlockKind, facet: Option<&GeminiBlockFacet>) -> Option<Valu
             }
             json!({ "functionCall": call })
         }
-        BlockKind::Tools { .. } | BlockKind::Blob { .. } | BlockKind::ToolResult { .. } | BlockKind::Error { .. } => return None,
+        BlockKind::ServerCall { name, input, output, .. } => match (name.as_str(), input, output) {
+            (CODE_EXECUTION, Some(input), None) => json!({ "executableCode": with_id(input) }),
+            (CODE_EXECUTION, None, Some(output)) => json!({ "codeExecutionResult": with_id(output) }),
+            (_, Some(input), None) => json!({ "toolCall": with_id(&json!({ "toolType": name, "args": input })) }),
+            (_, None, Some(output)) => json!({ "toolResponse": with_id(&json!({ "toolType": name, "response": output })) }),
+            _ => return None,
+        },
+        BlockKind::Blob { hash, name, .. } => {
+            let Some(media::Resolved::Inline { media_type, b64 }) = resolved.get(hash) else { return None };
+            let mut media = json!({ "mimeType": media_type, "data": b64 });
+            if let Some(name) = name {
+                media["displayName"] = json!(name);
+            }
+            json!({ "inlineData": media })
+        }
+        BlockKind::UnparsedBlock { original_json } => return Some(original_json.clone()),
+        BlockKind::Tools { .. } | BlockKind::ToolResult { .. } | BlockKind::Error { .. } => return None,
     };
     if let Some(signature) = facet.and_then(|f| f.thought_signature.as_ref()) {
         part["thoughtSignature"] = json!(signature);
     }
     Some(part)
-}
-
-fn format_fenced_code_block(language: &str, body: &str) -> String {
-    let longest_run = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    let fence = "`".repeat(longest_run.max(2) + 1);
-    format!("{fence}{language}\n{}\n{fence}", body.strip_suffix('\n').unwrap_or(body))
 }
 
 // -- SSE interpretation --
@@ -1179,8 +1351,13 @@ struct GeminiState {
     requested_model: String,
     /// The model serving the reply, once a response chunk names it.
     served_model: Option<String>,
+    /// The response's `responseId`, once a chunk names it. Ids ri
+    /// generates for calls include it, so two replies never share one.
+    response_id: Option<String>,
     /// How many function calls the reply has made so far.
     function_call_count: u64,
+    /// The bytes of media blocks emitted since the driver last stored them.
+    media_to_store: Vec<Vec<u8>>,
     usage: Usage,
     done: bool,
 }
@@ -1191,7 +1368,9 @@ impl GeminiState {
             text_run: None,
             requested_model: requested_model.to_string(),
             served_model: None,
+            response_id: None,
             function_call_count: 0,
+            media_to_store: Vec::new(),
             usage: Usage::default(),
             done: false,
         }
@@ -1245,10 +1424,19 @@ impl GeminiState {
         }
 
         self.record_served_model(response);
+        if let Some(id) = response["responseId"].as_str() {
+            self.response_id = Some(id.to_string());
+        }
+        self.record_usage(response);
 
         let candidate = match response.get("candidates").and_then(|c| c.get(0)) {
             Some(c) => c,
-            None => return out,
+            None => {
+                if let Some(reason) = response["promptFeedback"]["blockReason"].as_str() {
+                    self.end_with_blocked_prompt(reason, &response["promptFeedback"], &mut out);
+                }
+                return out;
+            }
         };
 
         if let Some(parts) = candidate.get("content")
@@ -1260,17 +1448,6 @@ impl GeminiState {
             }
         }
 
-        if let Some(um) = response.get("usageMetadata") {
-            if let Some(n) = um["promptTokenCount"].as_u64() { self.usage.input_tokens = n; }
-            let candidates_token_count = um["candidatesTokenCount"].as_u64();
-            let thoughts_token_count = um["thoughtsTokenCount"].as_u64();
-            if candidates_token_count.is_some() || thoughts_token_count.is_some() {
-                self.usage.output_tokens = candidates_token_count.unwrap_or(0) + thoughts_token_count.unwrap_or(0);
-            }
-            if let Some(n) = um["cachedContentTokenCount"].as_u64() { self.usage.cache_read_tokens = n; }
-            self.usage.extras = Some(um.clone());
-        }
-
         if let Some(reason) = candidate.get("finishReason").and_then(|r| r.as_str()) {
             self.finish_text_run(&mut out);
             if self.served_model.is_none() {
@@ -1279,25 +1456,56 @@ impl GeminiState {
                     self.requested_model
                 );
             }
-            self.emit_usage(&mut out);
-            self.done = true;
-            match reason {
-                "STOP" => out.push(Ok(StreamEvent::Done)),
-                "MAX_TOKENS" => {
-                    tracing::warn!("the model stopped at the output token limit (finish reason [MAX_TOKENS])");
-                    out.push(Ok(StreamEvent::Error(
-                        "The model reached the output token limit, so this reply is cut off (finish reason [MAX_TOKENS])".into(),
-                    )));
-                    out.push(Ok(StreamEvent::Done));
+            let stop_reason = stop_reason_of(reason);
+            if stop_reason == StopReason::Refusal {
+                let mut explanation = format!("Gemini stopped the reply (finish reason [{reason}])");
+                if let Some(message) = candidate["finishMessage"].as_str() {
+                    explanation.push_str(": ");
+                    explanation.push_str(message);
                 }
-                other => {
-                    out.push(Ok(StreamEvent::Error(format!("Gemini finish reason: {}", other))));
-                    out.push(Ok(StreamEvent::Done));
-                }
+                out.push(Ok(StreamEvent::Error(explanation)));
             }
+            self.end_response(stop_reason, &mut out);
         }
 
         out
+    }
+
+    /// Read the chunk's usage. Gemini repeats the running totals on every
+    /// chunk, so the last chunk's counts hold. The prompt ri sent and the
+    /// tool results Gemini added on its own side are both input.
+    fn record_usage(&mut self, response: &Value) {
+        let Some(um) = response.get("usageMetadata") else { return };
+        if let Some(n) = um["promptTokenCount"].as_u64() {
+            self.usage.input_tokens = n + um["toolUsePromptTokenCount"].as_u64().unwrap_or(0);
+        }
+        let candidates_token_count = um["candidatesTokenCount"].as_u64();
+        let thoughts_token_count = um["thoughtsTokenCount"].as_u64();
+        if candidates_token_count.is_some() || thoughts_token_count.is_some() {
+            self.usage.output_tokens = candidates_token_count.unwrap_or(0) + thoughts_token_count.unwrap_or(0);
+        }
+        if let Some(n) = um["cachedContentTokenCount"].as_u64() { self.usage.cache_read_tokens = n; }
+        self.usage.extras = Some(um.clone());
+    }
+
+    /// Gemini refused the prompt before writing anything: the response has
+    /// no candidate, only the reason.
+    fn end_with_blocked_prompt(&mut self, reason: &str, feedback: &Value, out: &mut Vec<Result<StreamEvent, ApiError>>) {
+        tracing::warn!("Gemini blocked the prompt (block reason [{}])", reason);
+        let mut explanation = format!("Gemini blocked the prompt and wrote no reply (block reason [{reason}])");
+        if let Some(message) = feedback["blockReasonMessage"].as_str() {
+            explanation.push_str(": ");
+            explanation.push_str(message);
+        }
+        out.push(Ok(StreamEvent::Error(explanation)));
+        self.end_response(StopReason::Refusal, out);
+    }
+
+    fn end_response(&mut self, stop_reason: StopReason, out: &mut Vec<Result<StreamEvent, ApiError>>) {
+        self.emit_usage(out);
+        out.push(Ok(StreamEvent::StopReason(stop_reason)));
+        out.push(Ok(StreamEvent::Done));
+        self.done = true;
     }
 
     /// Record the model a response chunk names. Every chunk names the same
@@ -1330,10 +1538,7 @@ impl GeminiState {
         if fields.contains_key("functionCall") {
             self.function_call_count += 1;
         }
-        let Some(block) = self.finish_part(&part) else {
-            tracing::warn!("Gemini sent a [{}] part, which ri does not read, so ri leaves it out of the reply", part_type(&part));
-            return;
-        };
+        let block = self.finish_part(&part);
         // A part other than text arrives whole, so its live events and its
         // finished block go out together.
         match &block.kind {
@@ -1387,17 +1592,27 @@ impl GeminiState {
     /// Finish the run of text, if one is open, and emit its block.
     fn finish_text_run(&mut self, out: &mut Vec<Result<StreamEvent, ApiError>>) {
         let Some(run) = self.text_run.take() else { return };
-        if let Some(block) = self.finish_part(&Value::Object(run)) {
-            out.push(Ok(StreamEvent::BlockEnd(block)));
-        }
+        let block = self.finish_part(&Value::Object(run));
+        out.push(Ok(StreamEvent::BlockEnd(block)));
     }
 
     /// Turn a part the API has finished sending into ri's block, and check
     /// that the block rebuilds into what the API sent. A difference is logged
-    /// and recorded in the facet. `None` for a part ri does not read.
-    fn finish_part(&self, part: &Value) -> Option<ContentBlock> {
-        let (kind, mut facet) = parse_part(part, self.served_or_requested_model(), self.function_call_count)?;
-        let rebuilt_part = build_part(&kind, facet.as_ref()).unwrap_or(Value::Null);
+    /// and recorded in the facet. Media bytes wait in `media_to_store`.
+    fn finish_part(&mut self, part: &Value) -> ContentBlock {
+        let generated_id_suffix = match &self.response_id {
+            Some(response_id) => format!("{}_{}", response_id, self.function_call_count),
+            None => self.function_call_count.to_string(),
+        };
+        let ParsedPart { kind, mut facet, media } = parse_part(part, self.served_or_requested_model(), &generated_id_suffix);
+        if let BlockKind::UnparsedBlock { .. } = kind {
+            tracing::warn!("Gemini sent a [{}] part, which ri keeps whole, and only Gemini reads it back", part_type(part));
+        }
+        let mut sent_media = media::ResolvedMap::new();
+        if let (BlockKind::Blob { hash, media_type, .. }, Some(b64)) = (&kind, part["inlineData"]["data"].as_str()) {
+            sent_media.insert(hash.clone(), media::Resolved::Inline { media_type: media_type.clone(), b64: b64.to_string() });
+        }
+        let rebuilt_part = build_part(&kind, facet.as_ref(), &sent_media).unwrap_or(Value::Null);
         if let Some(difference) = find_json_difference(part, &rebuilt_part) {
             tracing::warn!(
                 "Gemini sent a [{}] part that ri does not rebuild exactly, so later requests send ri's form. \
@@ -1405,21 +1620,40 @@ impl GeminiState {
                 part_type(part), difference
             );
             facet
-                .get_or_insert_with(|| GeminiBlockFacet {
-                    model: self.served_or_requested_model().to_string(),
-                    thought_signature: None,
-                    id_generated_by_ri: false,
-                    rebuild_difference: None,
-                })
+                .get_or_insert_with(|| GeminiBlockFacet::new(self.served_or_requested_model()))
                 .rebuild_difference = Some(difference);
         }
+        self.media_to_store.extend(media);
         let mut block = ContentBlock::from(kind);
         if let Some(facet) = facet {
             if let Err(e) = block.set_facet(&facet) {
                 tracing::error!("ri could not store the Gemini facet of a [{}] part: {}", part_type(part), e);
             }
         }
-        Some(block)
+        block
+    }
+}
+
+/// ri's stop reason for a Gemini finish reason. Gemini ends a turn it will
+/// continue with `CONTINUATION`, which ri does not continue.
+fn stop_reason_of(finish_reason: &str) -> StopReason {
+    match finish_reason {
+        "STOP" => StopReason::EndTurn,
+        "CONTINUATION" => StopReason::PauseTurn,
+        "MAX_TOKENS" => {
+            tracing::info!("the model stopped at the output token limit (finish reason [MAX_TOKENS])");
+            StopReason::MaxTokens
+        }
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => StopReason::Refusal,
+        reason if reason.starts_with("IMAGE_") => StopReason::Refusal,
+        "MISSING_THOUGHT_SIGNATURE" => {
+            tracing::error!("Gemini stopped the reply because a request from ri lacked a thought signature (finish reason [MISSING_THOUGHT_SIGNATURE])");
+            StopReason::Unrecognized(finish_reason.to_string())
+        }
+        other => {
+            tracing::warn!("Gemini ended the reply with finish reason [{}], which ri does not recognize", other);
+            StopReason::Unrecognized(other.to_string())
+        }
     }
 }
 
@@ -1494,12 +1728,7 @@ mod tests {
     }
 
     fn attach_gemini_facet(mut block: ContentBlock, model: &str, thought_signature: Option<&str>) -> ContentBlock {
-        block.set_facet(&GeminiBlockFacet {
-            model: model.into(),
-            thought_signature: thought_signature.map(String::from),
-            id_generated_by_ri: false,
-            rebuild_difference: None,
-        }).unwrap();
+        block.set_facet(&GeminiBlockFacet { thought_signature: thought_signature.map(String::from), ..GeminiBlockFacet::new(model) }).unwrap();
         block
     }
 
@@ -1519,7 +1748,6 @@ mod tests {
             messages,
             thinking: ThinkingLevel::Low,
             max_tokens: Some(200),
-            native_tools: false,
             blobs: Arc::new(ri::Blobs::new(dir).unwrap()),
         }
     }
@@ -1527,6 +1755,12 @@ mod tests {
     fn projected(model_id: &str, messages: Vec<Message>) -> (Value, Vec<Deviation>) {
         let mut deviations: Vec<Deviation> = Vec::new();
         let body = build_api_key_body(&options(model_id, messages), &media::ResolvedMap::new(), &mut deviations);
+        (body, deviations)
+    }
+
+    fn projected_with_media(model_id: &str, messages: Vec<Message>, resolved: &media::ResolvedMap) -> (Value, Vec<Deviation>) {
+        let mut deviations: Vec<Deviation> = Vec::new();
+        let body = build_api_key_body(&options(model_id, messages), resolved, &mut deviations);
         (body, deviations)
     }
 
@@ -1630,7 +1864,7 @@ mod tests {
                 json!({ "functionCall": { "name": "read", "args": { "path": "main.rs" } }, "thoughtSignature": "Y2FsbA==" }),
                 json!({ "functionCall": { "name": "read", "args": { "path": "lib.rs" } } }),
             ], TARGET), None),
-            Message::new(Role::User, vec![tool_result("read_1"), tool_result("read_2")], None),
+            Message::new(Role::User, vec![tool_result("read_r1_1"), tool_result("read_r1_2")], None),
             Message::new(Role::Assistant, streamed(vec![
                 json!({ "thought": true, "text": "**Summarizing**" }),
                 json!({ "text": "An empty main." }),
@@ -1677,48 +1911,57 @@ mod tests {
     }
 
     /// Argon makes two parallel calls, one with an id and one without, then
-    /// runs code, searches, and answers in text signed twice, with an empty
-    /// thought part inside the answer. Its own next request sends every part
-    /// back as it arrived, except that the calls go without ids, code
-    /// execution goes as ri's fenced text, and the search it was never asked
-    /// for is left out. Another Gemini model reads Argon's summary as text and
-    /// everything else the same way.
+    /// runs code that draws a chart, searches, and answers in text signed
+    /// twice, with an empty thought part inside the answer. Its own next
+    /// request sends every part back as it arrived, the chart included, and
+    /// leaves out only the call id ri generated. Another Gemini model reads
+    /// Argon's summary and server parts as text, and so does Argon once the
+    /// search result is gone.
     #[test]
-    fn parallel_calls_and_code_execution_sent_back_to_their_model_and_another() {
+    fn parallel_calls_code_and_search_sent_back_to_their_model_and_another() {
         let calls = streamed(vec![
             json!({ "thought": true, "text": "**Planning**" }),
             json!({ "functionCall": { "id": "call_1", "name": "read", "args": { "path": "a" } }, "thoughtSignature": "Y2FsbA==" }),
             json!({ "functionCall": { "name": "read", "args": { "path": "b" } } }),
             json!({ "text": "" }),
         ], PRODUCER);
-        let answer = streamed(vec![
+        let server_parts = vec![
             json!({ "executableCode": { "language": "PYTHON", "code": "print(1 + 1)\n", "id": "call_9" }, "thoughtSignature": "Y29kZQ==" }),
             json!({ "codeExecutionResult": { "outcome": "OUTCOME_OK", "output": "2\n", "id": "call_9" } }),
+            json!({ "inlineData": { "mimeType": "image/png", "data": "cG5nLWJ5dGVz", "displayName": "plot.png" } }),
             json!({ "toolCall": { "toolType": "GOOGLE_SEARCH_WEB", "args": { "queries": ["x"] }, "id": "call_8" }, "thoughtSignature": "c2VhcmNo" }),
+            json!({ "toolResponse": { "toolType": "GOOGLE_SEARCH_WEB", "response": { "search_suggestions": "<style/>" }, "id": "call_8" }, "thoughtSignature": "cmVzcA==" }),
+        ];
+        let mut answer_parts = server_parts.clone();
+        answer_parts.extend([
             json!({ "text": "Both files ", "thought": false }),
             json!({ "thought": true, "text": "" }),
             json!({ "text": "are short.", "thoughtSignature": "bWlk" }),
             json!({ "text": " Done." }),
             json!({ "text": "", "thoughtSignature": "ZW5k" }),
-        ], PRODUCER);
+        ]);
+        let answer = streamed(answer_parts, PRODUCER);
 
         assert_eq!(calls.len(), 3, "the unsigned empty part after the calls is no block");
         assert_eq!(calls[0].kind, BlockKind::Thinking { thinking: "**Planning**".into() });
         assert_eq!(facet(&calls[0]).unwrap().model, PRODUCER);
         assert_eq!(calls[1].kind, BlockKind::ToolUse { id: "call_1".into(), name: "read".into(), input: json!({ "path": "a" }) });
         assert_eq!(facet(&calls[1]).unwrap().thought_signature.as_deref(), Some("Y2FsbA=="));
-        assert_eq!(calls[2].kind, BlockKind::ToolUse { id: "read_2".into(), name: "read".into(), input: json!({ "path": "b" }) });
+        assert_eq!(calls[2].kind, BlockKind::ToolUse { id: "read_r1_2".into(), name: "read".into(), input: json!({ "path": "b" }) });
         assert!(facet(&calls[2]).unwrap().id_generated_by_ri);
 
-        let texts: Vec<&str> = answer.iter().map(|b| match &b.kind {
-            BlockKind::Text { text } => text.as_str(),
-            other => panic!("expected text, found {other:?}"),
-        }).collect();
-        assert_eq!(texts, ["```python\nprint(1 + 1)\n```", "```text\n2\n```", "Both files are short.", " Done."]);
-        let differences: Vec<bool> = answer.iter().map(|b| facet(b).unwrap().rebuild_difference.is_some()).collect();
-        assert_eq!(differences, [true, true, false, false], "only code execution fails to rebuild");
-        let signatures: Vec<Option<String>> = answer.iter().map(|b| facet(b).unwrap().thought_signature).collect();
-        assert_eq!(signatures, [Some("Y29kZQ==".into()), None, Some("bWlk".into()), Some("ZW5k".into())]);
+        let image_hash = ri::blob::hash_bytes(b"png-bytes");
+        assert_eq!(answer.iter().map(|b| b.kind.clone()).collect::<Vec<_>>(), vec![
+            BlockKind::ServerCall { name: "code_execution".into(), input: Some(json!({ "language": "PYTHON", "code": "print(1 + 1)\n" })), output: None, is_error: false },
+            BlockKind::ServerCall { name: "code_execution".into(), input: None, output: Some(json!({ "outcome": "OUTCOME_OK", "output": "2\n" })), is_error: false },
+            BlockKind::Blob { media_type: "image/png".into(), hash: image_hash.clone(), name: Some("plot.png".into()), size: 9 },
+            BlockKind::ServerCall { name: "GOOGLE_SEARCH_WEB".into(), input: Some(json!({ "queries": ["x"] })), output: None, is_error: false },
+            BlockKind::ServerCall { name: "GOOGLE_SEARCH_WEB".into(), input: None, output: Some(json!({ "search_suggestions": "<style/>" })), is_error: false },
+            BlockKind::Text { text: "Both files are short.".into() },
+            BlockKind::Text { text: " Done.".into() },
+        ]);
+        assert!(answer.iter().all(|b| facet(b).unwrap().rebuild_difference.is_none()), "every part rebuilds exactly");
+        assert_eq!(facet(&answer[3]).unwrap().id.as_deref(), Some("call_8"));
 
         let messages = vec![
             Message::new(Role::System, vec![ContentBlock::tools(vec![schema("read")])], None),
@@ -1726,43 +1969,154 @@ mod tests {
             Message::new(Role::Assistant, calls, None),
             Message::new(Role::User, vec![
                 ContentBlock::tool_result_text("call_1", "short", false, None),
-                ContentBlock::tool_result_text("read_2", "short", false, None),
+                ContentBlock::tool_result_text("read_r1_2", "short", false, None),
             ], None),
-            Message::new(Role::Assistant, answer, None),
+            Message::new(Role::Assistant, answer.clone(), None),
             Message::new(Role::User, vec![ContentBlock::text("thanks")], None),
         ];
         let summary_message = messages[2].id.clone();
         let answer_message = messages[4].id.clone();
-        let changed_by_rebuild = |block| Deviation { message: answer_message.clone(), block: Some(block), by: Side::Client, kind: DeviationKind::BlockChangedByRebuild };
+        let demoted_server_call = |block| Deviation { message: answer_message.clone(), block: Some(block), by: Side::Client, kind: DeviationKind::ServerCallDemotedToText };
+        let mut resolved = media::ResolvedMap::new();
+        resolved.insert(image_hash, media::Resolved::Inline { media_type: "image/png".into(), b64: "cG5nLWJ5dGVz".into() });
         let sent_calls = json!([
-            { "functionCall": { "name": "read", "args": { "path": "a" } }, "thoughtSignature": "Y2FsbA==" },
+            { "functionCall": { "id": "call_1", "name": "read", "args": { "path": "a" } }, "thoughtSignature": "Y2FsbA==" },
             { "functionCall": { "name": "read", "args": { "path": "b" } } },
         ]);
-        let sent_answer = json!([
-            { "text": "```python\nprint(1 + 1)\n```", "thoughtSignature": "Y29kZQ==" },
-            { "text": "```text\n2\n```" },
-            { "text": "Both files are short.", "thoughtSignature": "bWlk" },
-            { "text": " Done.", "thoughtSignature": "ZW5k" },
+        let sent_responses = json!([
+            { "functionResponse": { "id": "call_1", "name": "read", "response": { "output": "short" } } },
+            { "functionResponse": { "name": "read", "response": { "output": "short" } } },
         ]);
+        let sent_text = [
+            json!({ "text": "Both files are short.", "thoughtSignature": "bWlk" }),
+            json!({ "text": " Done.", "thoughtSignature": "ZW5k" }),
+        ];
 
-        let (body, deviations) = projected(PRODUCER, messages.clone());
+        let (body, deviations) = projected_with_media(PRODUCER, messages.clone(), &resolved);
+        assert_eq!(body["toolConfig"], json!({ "includeServerSideToolInvocations": true }));
+        assert_eq!(body["tools"].as_array().unwrap().len(), 4, "the client functions, then search, code execution, and URL reading");
         let contents = body["contents"].as_array().unwrap();
         assert_eq!(contents.len(), 5);
         assert_eq!(contents[1]["parts"], sent_calls, "Argon's own summary stays home");
-        assert_eq!(contents[2]["parts"][0]["functionResponse"], json!({ "name": "read", "response": { "output": "short" } }));
-        assert_eq!(contents[3]["parts"], sent_answer);
-        assert_eq!(deviations, vec![changed_by_rebuild(0), changed_by_rebuild(1)]);
+        assert_eq!(contents[2]["parts"], sent_responses);
+        let mut sent_answer = server_parts.clone();
+        sent_answer.extend(sent_text.clone());
+        assert_eq!(contents[3]["parts"], Value::Array(sent_answer));
+        assert_eq!(deviations, vec![]);
+
+        let (body, deviations) = projected_with_media(TARGET, messages.clone(), &resolved);
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 5);
+        assert_eq!(contents[1]["parts"], sent_calls);
+        assert_eq!(contents[2]["parts"][0], json!({ "text": "[thinking: **Planning**]" }), "another model reads Argon's summary as user text");
+        let mut sent_answer = vec![server_parts[2].clone()];
+        sent_answer.extend(sent_text.clone());
+        assert_eq!(contents[3]["parts"], Value::Array(sent_answer), "the chart stays in the model turn");
+        let server_text = contents[4]["parts"].as_array().unwrap();
+        assert_eq!(server_text.len(), 5);
+        assert_eq!(server_text[0]["text"], "[server call: code_execution] {\"code\":\"print(1 + 1)\\n\",\"language\":\"PYTHON\"}");
+        assert_eq!(server_text[4]["text"], "thanks");
+        assert_eq!(deviations, vec![
+            Deviation { message: summary_message, block: Some(0), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText },
+            demoted_server_call(0),
+            demoted_server_call(1),
+            demoted_server_call(3),
+            demoted_server_call(4),
+        ]);
+
+        let mut without_search_result = messages;
+        without_search_result[4].content.remove(4);
+        let (body, deviations) = projected_with_media(PRODUCER, without_search_result, &resolved);
+        assert_eq!(body["contents"][4]["parts"].as_array().unwrap().len(), 4, "a search without its result takes every server part to text");
+        assert_eq!(deviations, vec![demoted_server_call(0), demoted_server_call(1), demoted_server_call(3)]);
+    }
+
+    /// A Claude turn that searched, wrote its answer in three text blocks,
+    /// and called a client tool continues on Gemini. The answer reads as one
+    /// text, the search as user text, and the call as a native call with its
+    /// id and the signature Gemini documents for calls it did not sign. A
+    /// block only Anthropic reads is left out.
+    #[test]
+    fn claude_turn_with_a_search_and_a_call_continued_on_gemini() {
+        let anthropic = |mut block: ContentBlock, fields: Value| {
+            block.meta = Some(json!({ "anthropic-messages": fields }));
+            block
+        };
+        let messages = vec![
+            Message::new(Role::System, vec![ContentBlock::tools(vec![schema("read")])], None),
+            Message::new(Role::User, vec![ContentBlock::text("go")], None),
+            Message::new(Role::Assistant, vec![
+                anthropic(ContentBlock::thinking("claude reasoned"), json!({ "model": "claude-opus-5-5", "signature": "c2ln" })),
+                anthropic(BlockKind::ServerCall { name: "web_search".into(), input: Some(json!({ "query": "x" })), output: None, is_error: false }.into(), json!({ "model": "claude-opus-5-5", "id": "srvtoolu_1" })),
+                anthropic(BlockKind::ServerCall { name: "web_search".into(), input: None, output: Some(json!([{ "title": "X" }])), is_error: false }.into(), json!({ "model": "claude-opus-5-5", "tool_use_id": "srvtoolu_1" })),
+                ContentBlock::text("Found it."),
+                ContentBlock::text(" "),
+                ContentBlock::text("Reading."),
+                ContentBlock::tool_use("toolu_1", "read", json!({ "path": "a" })),
+                anthropic(BlockKind::UnparsedBlock { original_json: json!({ "type": "container_upload" }) }.into(), json!({ "model": "claude-opus-5-5" })),
+            ], None),
+            Message::new(Role::User, vec![ContentBlock::tool_result_text("toolu_1", "short", false, None)], None),
+        ];
+        let turn = messages[2].id.clone();
+        let deviation = |block, kind| Deviation { message: turn.clone(), block: Some(block), by: Side::Client, kind };
 
         let (body, deviations) = projected(TARGET, messages);
         let contents = body["contents"].as_array().unwrap();
-        assert_eq!(contents[1]["parts"], sent_calls);
-        assert_eq!(contents[2]["parts"][0], json!({ "text": "[thinking: **Planning**]" }), "another model reads Argon's summary as user text");
-        assert_eq!(contents[3]["parts"], sent_answer);
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[1]["parts"], json!([
+            { "text": "Found it. Reading." },
+            { "functionCall": { "id": "toolu_1", "name": "read", "args": { "path": "a" } }, "thoughtSignature": "skip_thought_signature_validator" },
+        ]));
+        assert_eq!(contents[2]["parts"], json!([
+            { "text": "[thinking: claude reasoned]" },
+            { "text": "[server call: web_search] {\"query\":\"x\"}" },
+            { "text": "[server result: web_search] [{\"title\":\"X\"}]" },
+            { "functionResponse": { "id": "toolu_1", "name": "read", "response": { "output": "short" } } },
+        ]));
         assert_eq!(deviations, vec![
-            Deviation { message: summary_message, block: Some(0), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText },
-            changed_by_rebuild(0),
-            changed_by_rebuild(1),
+            deviation(0, DeviationKind::ThinkingDemotedToText),
+            deviation(1, DeviationKind::ServerCallDemotedToText),
+            deviation(2, DeviationKind::ServerCallDemotedToText),
+            deviation(7, DeviationKind::UnparsedBlockDropped),
         ]);
+    }
+
+    /// Gemini refuses one prompt outright, cuts a second reply off at the
+    /// output limit after reading a page, and stops a third for safety. Each
+    /// reply names its stop reason; only the refusals explain themselves.
+    #[test]
+    fn prompt_blocked_reply_cut_off_and_reply_stopped_for_safety() {
+        let replay = |events: Vec<Value>| {
+            let mut state = GeminiState::new(TARGET);
+            let mut accumulator = ri::StreamAccumulator::new();
+            for event in events {
+                let sse = SseEvent { event_type: String::new(), data: event.to_string() };
+                for event in state.interpret_sse(&sse) {
+                    accumulator.feed(&event.unwrap());
+                }
+            }
+            accumulator.finish()
+        };
+
+        let blocked = replay(vec![json!({ "promptFeedback": { "blockReason": "OTHER" }, "usageMetadata": { "promptTokenCount": 12 }, "modelVersion": TARGET })]);
+        assert_eq!(blocked.stop_reason, Some(StopReason::Refusal));
+        assert_eq!(blocked.content, vec![ContentBlock::error("Gemini blocked the prompt and wrote no reply (block reason [OTHER])")]);
+
+        let cut_off = replay(vec![json!({
+            "candidates": [{ "content": { "parts": [{ "text": "The page says" }], "role": "model" }, "finishReason": "MAX_TOKENS" }],
+            "usageMetadata": { "promptTokenCount": 100, "toolUsePromptTokenCount": 1600, "candidatesTokenCount": 3 },
+            "modelVersion": TARGET,
+        })]);
+        assert_eq!(cut_off.stop_reason, Some(StopReason::MaxTokens));
+        assert_eq!(cut_off.content, vec![ContentBlock::text("The page says")], "the limit writes no error block");
+        assert_eq!(cut_off.usage.unwrap().input_tokens, 1700, "the page Gemini read counts as input");
+
+        let unsafe_reply = replay(vec![json!({
+            "candidates": [{ "content": { "parts": [], "role": "model" }, "finishReason": "SAFETY", "finishMessage": "Blocked." }],
+            "modelVersion": TARGET,
+        })]);
+        assert_eq!(unsafe_reply.stop_reason, Some(StopReason::Refusal));
+        assert_eq!(unsafe_reply.content, vec![ContentBlock::error("Gemini stopped the reply (finish reason [SAFETY]): Blocked.")]);
     }
 
     /// The API reports an overload while the model is still writing its

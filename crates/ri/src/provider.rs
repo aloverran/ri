@@ -77,8 +77,9 @@ impl FromStr for ThinkingLevel {
 /// The system prompt is the leading run of `Role::System` messages in
 /// `messages`, and the tool set is whatever the messages declare through
 /// `BlockKind::Tools`. Both therefore live in the context a provider
-/// replays, so a request is a pure function of its messages plus the four
-/// knobs below.
+/// sends, so a request is a pure function of its messages, the model, and
+/// the knobs below. A provider declares the tools its API runs on its own
+/// side, such as web search, on every request.
 pub struct RequestOptions {
     pub model: Model,
     pub messages: Vec<Message>,
@@ -87,8 +88,6 @@ pub struct RequestOptions {
     /// from the caller. A provider then omits the field, or sends
     /// `Model::max_tokens` if its API requires a value.
     pub max_tokens: Option<usize>,
-    /// Whether to enable all of a model's built-in capabilities (e.g. Gemini's google_search + code_execution).
-    pub native_tools: bool,
     /// The global blob store. Lives alongside the `messages` that carry
     /// `Blob` refs, so a provider can resolve a content address to bytes
     /// only for the blobs a request will actually transmit.
@@ -152,6 +151,12 @@ pub enum DeviationKind {
     /// from what the API sent when the block was parsed. The provider's
     /// facet on the block records the difference.
     BlockChangedByRebuild,
+    /// A server call was sent as labeled text, because the target cannot
+    /// take it as its own API's block.
+    ServerCallDemotedToText,
+    /// A block of a type its provider does not read was left out, because
+    /// only the API that sent it can take it back.
+    UnparsedBlockDropped,
     /// The API served the request with a different model than requested.
     ModelSubstituted { served: String },
 }

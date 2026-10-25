@@ -4,7 +4,7 @@
 //! call finish() when the stream ends to get the completed content blocks,
 //! the usage, and every deviation the provider reported.
 
-use crate::model::{BlockKind, ContentBlock, Usage};
+use crate::model::{BlockKind, ContentBlock, StopReason, Usage};
 use crate::provider::Deviation;
 use crate::stream::StreamEvent;
 
@@ -23,14 +23,18 @@ pub struct StreamAccumulator {
     partial_block: Option<PartialBlock>,
     content: Vec<ContentBlock>,
     usage: Option<Usage>,
+    stop_reason: Option<StopReason>,
     deviations: Vec<Deviation>,
 }
 
 /// A finished turn: the assistant content, the token usage the provider
-/// reported, and every place the model did not read the context as written.
+/// reported, why the model stopped, and every place the model did not read
+/// the context as written. `stop_reason` is `None` when the stream ended
+/// before the provider named a reason.
 pub struct Reply {
     pub content: Vec<ContentBlock>,
     pub usage: Option<Usage>,
+    pub stop_reason: Option<StopReason>,
     pub deviations: Vec<Deviation>,
 }
 
@@ -69,6 +73,10 @@ impl StreamAccumulator {
             }
             StreamEvent::Deviation(d) => self.deviations.push(d.clone()),
             StreamEvent::Usage(u) => self.usage = Some(u.clone()),
+            StreamEvent::StopReason(reason) => {
+                self.close_partial_block();
+                self.stop_reason = Some(reason.clone());
+            }
             StreamEvent::Error(e) => {
                 self.close_partial_block();
                 self.content.push(ContentBlock::error(e));
@@ -81,7 +89,7 @@ impl StreamAccumulator {
     /// and return the finished reply.
     pub fn finish(mut self) -> Reply {
         self.close_partial_block();
-        Reply { content: self.content, usage: self.usage, deviations: self.deviations }
+        Reply { content: self.content, usage: self.usage, stop_reason: self.stop_reason, deviations: self.deviations }
     }
 
     fn open_partial_block(&mut self, block: PartialBlock) {

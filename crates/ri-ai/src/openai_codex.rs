@@ -30,8 +30,8 @@ use uuid::Uuid;
 
 use ri::{
     ApiError, AuthMethod, BlockKind, ContentBlock, Deviation, DeviationKind, DropReason, EventStream, Facet,
-    HasMeta, LlmProvider, Message, Model, ModelCost, RequestOptions, Role, Side, StreamEvent, ThinkingLevel,
-    ToolSchema, Usage,
+    HasMeta, LlmProvider, Message, Model, ModelCost, RequestOptions, Role, Side, StopReason, StreamEvent,
+    ThinkingLevel, ToolSchema, Usage,
 };
 use crate::sse::{self, SseEvent, SseInterpreter};
 use crate::creds::{self, Credentials};
@@ -839,7 +839,8 @@ impl Wire<'_> {
         let role = if msg.role == Role::System { "developer" } else { "user" };
         let mut pending: Vec<Value> = Vec::new();
 
-        for (block_index, block) in msg.content.iter().enumerate() {
+        for (block_index, block) in projection::join_foreign_text_runs::<OpenAIBlockFacet>(msg) {
+            let block = block.as_ref();
             let facet = projection::read_facet::<OpenAIBlockFacet>(block, &msg.id, block_index);
             match &block.kind {
                 BlockKind::Text { text } if msg.role == Role::Assistant => {
@@ -949,6 +950,27 @@ impl Wire<'_> {
                         self.flush(role, &mut pending);
                         self.input.push(self.ids.additional_tools(&added));
                     }
+                }
+                // No server tool is declared on this API, so every server
+                // call is another API's and goes as text.
+                BlockKind::ServerCall { name, input, output, is_error } => {
+                    let text = projection::server_call_as_text(name, input.as_ref(), output.as_ref(), *is_error);
+                    self.deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ServerCallDemotedToText });
+                    if msg.role == Role::Assistant {
+                        self.flush(role, &mut pending);
+                        self.input.push(assistant_message_json(&text));
+                    } else {
+                        pending.push(json!({ "type": "input_text", "text": text }));
+                    }
+                }
+                BlockKind::UnparsedBlock { .. } if msg.role == Role::Assistant && facet.is_some() => {
+                    if let Some(item) = self.build_item_for_request(block, facet.as_ref(), msg, block_index) {
+                        self.flush(role, &mut pending);
+                        self.input.push(item);
+                    }
+                }
+                BlockKind::UnparsedBlock { .. } => {
+                    self.deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::UnparsedBlockDropped });
                 }
                 // An error block is a note for the operator, never model input.
                 BlockKind::Error { .. } => {}
@@ -1129,29 +1151,40 @@ impl Facet for OpenAIBlockFacet {
     const KEY: &'static str = "openai-responses";
 }
 
+impl OpenAIBlockFacet {
+    /// A facet that records only the model that served the reply.
+    fn new(model: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            id: None,
+            status: None,
+            encrypted_content: None,
+            summary_part_byte_lengths: Vec::new(),
+            phase: None,
+            namespace: None,
+            rebuild_difference: None,
+        }
+    }
+}
+
 /// The text between two summary parts of a reasoning item in a thinking
 /// block's text.
 const SUMMARY_PART_SEPARATOR: &str = "\n\n";
 
-/// Read one finished Responses item into ri's kind and the OpenAI facet, or
-/// `None` for an item type ri does not read. A reasoning item's text is its
+/// Read one finished Responses item into ri's kind and the OpenAI facet. An
+/// item of a type ri does not read is kept whole as an unparsed block. A reasoning item's text is its
 /// summary parts joined with a blank line. A message's text is the text of
 /// its content parts run together, a refusal's included, so a message with
 /// more than one part does not rebuild and the rebuild check reports it.
 /// Function call arguments that are not JSON become an error object in
 /// their place.
-fn parse_item(item: &Value, served_model: &str) -> Option<(BlockKind, OpenAIBlockFacet)> {
+fn parse_item(item: &Value, served_model: &str) -> (BlockKind, OpenAIBlockFacet) {
     let facet = OpenAIBlockFacet {
-        model: served_model.to_string(),
         id: item["id"].as_str().map(String::from),
         status: item["status"].as_str().map(String::from),
-        encrypted_content: None,
-        summary_part_byte_lengths: Vec::new(),
-        phase: None,
-        namespace: None,
-        rebuild_difference: None,
+        ..OpenAIBlockFacet::new(served_model)
     };
-    match item["type"].as_str()? {
+    match item["type"].as_str().unwrap_or("") {
         "reasoning" => {
             let parts: Vec<&str> = item["summary"]
                 .as_array()
@@ -1162,7 +1195,7 @@ fn parse_item(item: &Value, served_model: &str) -> Option<(BlockKind, OpenAIBloc
                 summary_part_byte_lengths: parts.iter().map(|part| part.len()).collect(),
                 ..facet
             };
-            Some((BlockKind::Thinking { thinking: parts.join(SUMMARY_PART_SEPARATOR) }, facet))
+            (BlockKind::Thinking { thinking: parts.join(SUMMARY_PART_SEPARATOR) }, facet)
         }
         "message" => {
             let text: String = item["content"]
@@ -1172,7 +1205,7 @@ fn parse_item(item: &Value, served_model: &str) -> Option<(BlockKind, OpenAIBloc
                 })
                 .unwrap_or_default();
             let facet = OpenAIBlockFacet { phase: item["phase"].as_str().map(String::from), ..facet };
-            Some((BlockKind::Text { text }, facet))
+            (BlockKind::Text { text }, facet)
         }
         "function_call" => {
             let arguments = item["arguments"].as_str().unwrap_or("");
@@ -1184,14 +1217,15 @@ fn parse_item(item: &Value, served_model: &str) -> Option<(BlockKind, OpenAIBloc
                 input,
             };
             let facet = OpenAIBlockFacet { namespace: item["namespace"].as_str().map(String::from), ..facet };
-            Some((kind, facet))
+            (kind, facet)
         }
-        _ => None,
+        _ => (BlockKind::UnparsedBlock { original_json: item.clone() }, OpenAIBlockFacet::new(served_model)),
     }
 }
 
 /// The Responses item for a block of a kind the API sends, built from the
-/// kind and the OpenAI facet, or `None` for a kind the API never sends.
+/// kind and the OpenAI facet, or `None` for a kind the API never sends. An
+/// unparsed block is the item as the API sent it.
 /// Projection builds what it sends from this form, and the rebuild check
 /// compares it with what the API sent, so the two cannot drift apart.
 fn build_item(kind: &BlockKind, facet: Option<&OpenAIBlockFacet>) -> Option<Value> {
@@ -1226,7 +1260,9 @@ fn build_item(kind: &BlockKind, facet: Option<&OpenAIBlockFacet>) -> Option<Valu
             }
             item
         }
-        BlockKind::Tools { .. } | BlockKind::Blob { .. } | BlockKind::ToolResult { .. } | BlockKind::Error { .. } => return None,
+        BlockKind::UnparsedBlock { original_json } => return Some(original_json.clone()),
+        BlockKind::Tools { .. } | BlockKind::Blob { .. } | BlockKind::ToolResult { .. } | BlockKind::Error { .. }
+        | BlockKind::ServerCall { .. } => return None,
     };
     if let Some(id) = facet.and_then(|f| f.id.as_ref()) {
         item["id"] = json!(id);
@@ -1348,8 +1384,8 @@ async fn resolve_blobs(opts: &RequestOptions) -> media::ResolvedMap {
 // item live, and they leave a partial block if the stream breaks first.
 
 /// The event types of the items ri does not read, and of audio output, which
-/// ri never asks for. Each such item warns when it finishes, so its events
-/// need no warning of their own.
+/// ri never asks for. Each such item arrives whole as an unparsed block and
+/// warns when it finishes, so its events need no warning of their own.
 const UNREAD_ITEM_EVENT_PREFIXES: &[&str] = &[
     "response.custom_tool_call_input.",
     "response.shell_call_command.",
@@ -1552,20 +1588,13 @@ impl CodexState {
         let item = &event["item"];
         let is_unfinished_call = item["type"] == "function_call" && item["status"].as_str().is_some_and(|s| s != "completed");
         let block = if is_unfinished_call {
-            Some(ContentBlock::error_for_unfinished_tool_call(
+            ContentBlock::error_for_unfinished_tool_call(
                 item["call_id"].as_str().unwrap_or(""),
                 item["name"].as_str().unwrap_or(""),
                 item["arguments"].as_str().unwrap_or(""),
-            ))
+            )
         } else {
             self.finish_item(item)
-        };
-        let Some(block) = block else {
-            tracing::warn!(
-                "OpenAI sent a [{}] item, which ri does not read, so ri leaves it out of the reply",
-                item["type"].as_str().unwrap_or("")
-            );
-            return;
         };
         if self.streaming_item_kind(event).is_some() {
             self.streaming_item = None;
@@ -1580,11 +1609,18 @@ impl CodexState {
 
     /// Turn an item the API has finished into ri's block, and check that the
     /// block rebuilds into what the API sent. A difference is logged and
-    /// recorded in the facet. `None` for an item type ri does not read.
-    fn finish_item(&self, item: &Value) -> Option<ContentBlock> {
+    /// recorded in the facet. An item of a type ri does not read warns, and
+    /// its block holds the item whole.
+    fn finish_item(&self, item: &Value) -> ContentBlock {
         let mut item = item.clone();
         normalize_item(&mut item);
-        let (kind, mut facet) = parse_item(&item, self.served_or_requested_model())?;
+        let (kind, mut facet) = parse_item(&item, self.served_or_requested_model());
+        if matches!(kind, BlockKind::UnparsedBlock { .. }) {
+            tracing::warn!(
+                "OpenAI sent a [{}] item, which ri keeps whole, and only OpenAI reads it back",
+                item["type"].as_str().unwrap_or("")
+            );
+        }
         let rebuilt_item = build_item(&kind, Some(&facet)).unwrap_or(Value::Null);
         if let Some(difference) = find_json_difference(&item, &rebuilt_item) {
             tracing::warn!(
@@ -1601,7 +1637,7 @@ impl CodexState {
                 item["type"].as_str().unwrap_or(""), e
             );
         }
-        Some(block)
+        block
     }
 
     fn complete_response(&mut self, event: &Value, event_type: &str, out: &mut Vec<Result<StreamEvent, ApiError>>) {
@@ -1623,21 +1659,45 @@ impl CodexState {
             };
         }
 
-        // An error event closes the partial block of an item still streaming,
-        // so the reply keeps what streamed of it, ahead of any held block.
-        if event_type == "response.incomplete" || event["response"]["status"].as_str() == Some("incomplete") {
-            let reason = event.pointer("/response/incomplete_details/reason")
-                .and_then(|r| r.as_str())
-                .unwrap_or("none given");
-            tracing::warn!("the response ended incomplete (incomplete reason [{}])", reason);
-            out.push(Ok(StreamEvent::Error(format!(
-                "The response ended before the model finished, so this reply is cut off (incomplete reason [{}])",
-                reason
-            ))));
-        } else if self.streaming_item.is_some() {
-            tracing::warn!("OpenAI completed the response before it finished the item it was streaming");
+        let status = event["response"]["status"].as_str()
+            .unwrap_or(if event_type == "response.incomplete" { "incomplete" } else { "completed" });
+        let stop_reason = match status {
+            "completed" => StopReason::EndTurn,
+            "incomplete" => {
+                let reason = event.pointer("/response/incomplete_details/reason").and_then(Value::as_str).unwrap_or("");
+                match reason {
+                    "max_output_tokens" => {
+                        tracing::info!("the response reached its output token limit, so the reply is cut off");
+                        StopReason::MaxTokens
+                    }
+                    // An error event closes the partial block of an item
+                    // still streaming, so the reply keeps what streamed of it,
+                    // ahead of any held block.
+                    "content_filter" => {
+                        tracing::warn!("OpenAI's content filter stopped the response");
+                        out.push(Ok(StreamEvent::Error(
+                            "OpenAI's content filter stopped the response, so this reply is cut off (incomplete reason [content_filter])".into(),
+                        )));
+                        StopReason::Refusal
+                    }
+                    other => {
+                        tracing::warn!("the response ended incomplete for a reason ri does not know [{}]", other);
+                        StopReason::Unrecognized(other.to_string())
+                    }
+                }
+            }
+            other => {
+                tracing::warn!("the response ended with a status ri does not know [{}]", other);
+                StopReason::Unrecognized(other.to_string())
+            }
+        };
+        // The API finishes every item before it ends the response, even one
+        // it cuts off, so an item still streaming here is a broken stream.
+        // The error event closes its partial block ahead of the held blocks.
+        if self.streaming_item.is_some() && stop_reason != StopReason::Refusal {
+            tracing::warn!("OpenAI ended the response before it finished the item it was streaming");
             out.push(Ok(StreamEvent::Error(
-                "OpenAI completed the response before it finished an item, so that item is cut off".into(),
+                "OpenAI ended the response before it finished an item, so that item is cut off".into(),
             )));
         }
         if self.served_model.is_none() {
@@ -1646,7 +1706,7 @@ impl CodexState {
                 self.requested_model
             );
         }
-        self.end_response(out);
+        self.end_response(Some(stop_reason), out);
     }
 
     /// End a stream that stopped before a terminal event. The Responses API
@@ -1660,17 +1720,21 @@ impl CodexState {
             out.push(Ok(StreamEvent::Error(
                 "The stream ended before OpenAI completed the response, so this reply may be cut off".into(),
             )));
-            self.end_response(&mut out);
+            self.end_response(None, &mut out);
         }
         out
     }
 
-    /// Send the blocks the reply still holds and end it. A block is held only
-    /// while an item streams, and an item still streaming here was closed by
-    /// an error event first, so the held blocks follow its partial block.
-    fn end_response(&mut self, out: &mut Vec<Result<StreamEvent, ApiError>>) {
+    /// Send the blocks the reply still holds and end it, with the stop reason
+    /// when the API named one. A block is held only while an item streams,
+    /// and an item still streaming here was closed by an error event first,
+    /// so the held blocks follow its partial block.
+    fn end_response(&mut self, stop_reason: Option<StopReason>, out: &mut Vec<Result<StreamEvent, ApiError>>) {
         self.streaming_item = None;
         out.extend(self.held_blocks.drain(..).map(|b| Ok(StreamEvent::BlockEnd(b))));
+        if let Some(stop_reason) = stop_reason {
+            out.push(Ok(StreamEvent::StopReason(stop_reason)));
+        }
         let u = &self.usage;
         if u.input_tokens > 0 || u.output_tokens > 0 {
             out.push(Ok(StreamEvent::Usage(u.clone())));
@@ -1793,7 +1857,6 @@ mod tests {
             messages,
             thinking: ThinkingLevel::Medium,
             max_tokens: None,
-            native_tools: false,
             blobs: Arc::new(ri::Blobs::new(dir).unwrap()),
         };
         project(&opts, caps, "conv-1", &media::ResolvedMap::new())
@@ -2003,19 +2066,20 @@ mod tests {
         accumulator.finish()
     }
 
-    /// A reply with reasoning, commentary, and two calls, sent back to the
-    /// model in the next turn. Each item goes back as it arrived, apart from
-    /// the fields not yet confirmed against the live API. The web search is
-    /// left out, and only the call a server-side program made fails to
-    /// rebuild, which the request reports.
+    /// A reply with reasoning, commentary, a web search, and two calls, sent
+    /// back to the model in the next turn. Each item goes back as it arrived,
+    /// apart from the fields not yet confirmed against the live API. The web
+    /// search is kept whole and goes back as it came, and only the call a
+    /// server-side program made fails to rebuild, which the request reports.
     #[test]
     fn streamed_reply_sent_back_to_its_model() {
         let reply = streamed(&reply_events());
         let usage = reply.usage.unwrap();
         assert_eq!((usage.input_tokens, usage.cache_read_tokens, usage.output_tokens), (812, 512, 96));
+        assert_eq!(reply.stop_reason, Some(StopReason::EndTurn));
 
         let content = reply.content;
-        assert_eq!(content.len(), 4, "{:#?}", content);
+        assert_eq!(content.len(), 5, "{:#?}", content);
         assert_eq!(content[0].kind, BlockKind::Thinking { thinking: format!("{FIRST_SUMMARY_PART}\n\n**Reading**") });
         assert_eq!(facet(&content[0]), OpenAIBlockFacet {
             id: Some("rs_1".into()),
@@ -2036,8 +2100,13 @@ mod tests {
             status: Some("completed".into()),
             ..openai_facet(SERVED)
         });
-        assert!(matches!(&content[3].kind, BlockKind::ToolUse { id, .. } if id == "call_2"));
-        let difference = facet(&content[3]).rebuild_difference.expect("a program's call does not rebuild");
+        let web_search = json!({
+            "type": "web_search_call", "id": "ws_3", "status": "completed", "action": { "type": "search", "query": "a.rs" },
+        });
+        assert_eq!(content[3].kind, BlockKind::UnparsedBlock { original_json: web_search.clone() });
+        assert_eq!(facet(&content[3]), openai_facet(SERVED));
+        assert!(matches!(&content[4].kind, BlockKind::ToolUse { id, .. } if id == "call_2"));
+        let difference = facet(&content[4]).rebuild_difference.expect("a program's call does not rebuild");
         assert!(difference.contains("[/caller] is missing"), "{difference}");
 
         let reply_message = assistant(content);
@@ -2056,13 +2125,14 @@ mod tests {
             "content": [{ "type": "output_text", "text": "Checking the file.", "annotations": [] }],
         }));
         assert_eq!(input[4], json!({ "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"a.rs\"}" }));
-        assert_eq!(input[5], json!({ "type": "function_call", "call_id": "call_2", "name": "exec", "arguments": "{\"cmd\":\"ls\"}" }));
-        assert_eq!(input[6]["call_id"], "call_1");
-        assert_eq!(input[7]["call_id"], "call_2");
-        assert_eq!(input.len(), 8);
+        assert_eq!(input[5], web_search);
+        assert_eq!(input[6], json!({ "type": "function_call", "call_id": "call_2", "name": "exec", "arguments": "{\"cmd\":\"ls\"}" }));
+        assert_eq!(input[7]["call_id"], "call_1");
+        assert_eq!(input[8]["call_id"], "call_2");
+        assert_eq!(input.len(), 9);
         assert_eq!(p.deviations, vec![Deviation {
             message: reply_message.id.clone(),
-            block: Some(3),
+            block: Some(4),
             by: Side::Client,
             kind: DeviationKind::BlockChangedByRebuild,
         }]);
@@ -2114,14 +2184,15 @@ mod tests {
         let kinds: Vec<&BlockKind> = reply.content.iter().map(|b| &b.kind).collect();
         assert_eq!(kinds, vec![
             &BlockKind::Thinking { thinking: "**Planning**".into() },
-            &BlockKind::Error { message: "OpenAI completed the response before it finished an item, so that item is cut off".into(), details: None },
+            &BlockKind::Error { message: "OpenAI ended the response before it finished an item, so that item is cut off".into(), details: None },
             &BlockKind::Text { text: "Checking the file.".into() },
         ]);
     }
 
     /// A response cut off by the output limit inside a call. The API closes
     /// the call as `incomplete`, and the reply holds the call's arguments as
-    /// far as they came in an error block, so the call never runs.
+    /// far as they came in an error block, so the call never runs. The stop
+    /// reason says the reply is cut off, so no note of its own does.
     #[test]
     fn response_cut_off_inside_a_call() {
         let mut events = vec![json!({ "type": "response.created", "response": { "model": SERVED } })];
@@ -2131,10 +2202,65 @@ mod tests {
             "incomplete_details": { "reason": "max_output_tokens" },
             "usage": { "input_tokens": 40, "output_tokens": 128 },
         }}));
-        let content = streamed(&events).content;
-        assert_eq!(content, vec![
+        let reply = streamed(&events);
+        assert_eq!(reply.content, vec![
             ContentBlock::error_for_unfinished_tool_call("call_1", "write", "{\"path\": \"a.rs\", \"text\": \"fn ma"),
-            ContentBlock::error("The response ended before the model finished, so this reply is cut off (incomplete reason [max_output_tokens])"),
+        ]);
+        assert_eq!(reply.stop_reason, Some(StopReason::MaxTokens));
+    }
+
+    /// The content filter stops a reply midway through its text. The reply
+    /// keeps the text as far as it streamed, then the filter's note, and
+    /// reads as a refusal.
+    #[test]
+    fn reply_stopped_by_the_content_filter() {
+        let reply = streamed(&[
+            json!({ "type": "response.created", "response": { "model": SERVED } }),
+            json!({ "type": "response.output_item.added", "output_index": 0, "item": {
+                "type": "message", "id": "msg_1", "role": "assistant", "status": "in_progress", "content": [],
+            }}),
+            json!({ "type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "Here is how" }),
+            json!({ "type": "response.incomplete", "response": {
+                "status": "incomplete", "incomplete_details": { "reason": "content_filter" }, "model": SERVED,
+            }}),
+        ]);
+        assert_eq!(reply.content, vec![
+            ContentBlock::text("Here is how"),
+            ContentBlock::error("OpenAI's content filter stopped the response, so this reply is cut off (incomplete reason [content_filter])"),
+        ]);
+        assert_eq!(reply.stop_reason, Some(StopReason::Refusal));
+    }
+
+    /// A Claude turn that searched the web and answered in text split around
+    /// its citations, then a Gemini turn holding a part ri keeps whole, both
+    /// continued on this API. The split answer reads as one text, the search
+    /// goes as text, and the Gemini part is left out.
+    #[test]
+    fn turns_with_server_calls_from_other_apis_continued_here() {
+        let claude_turn = assistant(vec![
+            ContentBlock::from(BlockKind::ServerCall { name: "web_search".into(), input: Some(json!({ "query": "rust" })), output: None, is_error: false }),
+            ContentBlock::from(BlockKind::ServerCall { name: "web_search".into(), input: None, output: Some(json!([{ "title": "Rust", "url": "https://rust-lang.org" }])), is_error: false }),
+            ContentBlock::text("Rust is"),
+            ContentBlock::text(" "),
+            ContentBlock::text("a language."),
+        ]);
+        let gemini_turn = assistant(vec![
+            ContentBlock::from(BlockKind::UnparsedBlock { original_json: json!({ "videoMetadata": {} }) }),
+            ContentBlock::text("Done."),
+        ]);
+        let p = projected(SERVED, vec![user("what is rust"), claude_turn.clone(), user("thanks"), gemini_turn.clone()]);
+        let texts: Vec<&str> = p.body["input"].as_array().unwrap().iter()
+            .filter_map(|item| item.pointer("/content/0/text").and_then(Value::as_str))
+            .collect();
+        assert!(texts.contains(&"[server call: web_search] {\"query\":\"rust\"}"), "{texts:?}");
+        assert!(texts.contains(&"[server result: web_search] [{\"title\":\"Rust\",\"url\":\"https://rust-lang.org\"}]"), "{texts:?}");
+        assert!(texts.contains(&"Rust is a language."), "{texts:?}");
+        assert!(texts.contains(&"Done."), "{texts:?}");
+        let kinds: Vec<(&ri::MessageId, Option<usize>, &DeviationKind)> = p.deviations.iter().map(|d| (&d.message, d.block, &d.kind)).collect();
+        assert_eq!(kinds, vec![
+            (&claude_turn.id, Some(0), &DeviationKind::ServerCallDemotedToText),
+            (&claude_turn.id, Some(1), &DeviationKind::ServerCallDemotedToText),
+            (&gemini_turn.id, Some(0), &DeviationKind::UnparsedBlockDropped),
         ]);
     }
 }

@@ -9,8 +9,8 @@ pub mod tool;
 // Top-level re-exports for convenience.
 pub use blob::{BlobHash, Blobs};
 pub use model::{
-    complete_tool_pairs, declared_tools, BlockKind, ContentBlock, Context, ContextId, Facet, HasMeta,
-    Message, MessageId, Ref, RefId, Role, Usage,
+    complete_tool_pairs, declared_tools, shorten_long_strings, text_runs, BlockKind, ContentBlock, Context, ContextId,
+    Facet, HasMeta, Message, MessageId, Ref, RefId, Role, StopReason, Usage,
 };
 pub use stream::StreamEvent;
 pub use provider::{

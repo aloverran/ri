@@ -3,7 +3,8 @@
 // Handles: model catalog, credential management, request building,
 // SSE interpretation, and login flow.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::pin::Pin;
 use std::path::PathBuf;
 use std::time::Duration;
 use async_trait::async_trait;
@@ -15,8 +16,9 @@ use tokio::sync::Mutex;
 use ri::{
     ApiError, AuthMethod, BlobHash, BlockKind, ContentBlock, Deviation, DeviationKind, DropReason,
     EventStream, Facet, HasMeta, LlmProvider, Message, MessageId, Model, ModelCost, RequestOptions,
-    Role, Side, StreamEvent, ThinkingLevel, ToolSchema, Usage,
+    Role, Side, StopReason, StreamEvent, ThinkingLevel, ToolSchema, Usage,
 };
+use crate::citations::{Citation, Citations};
 use crate::sse::{self, SseEvent, SseInterpreter};
 use crate::creds::{self, CredsGuard, Credentials};
 use crate::json_difference::find_json_difference;
@@ -240,13 +242,16 @@ impl LlmProvider for AnthropicProvider {
 
         let resolved = resolve_blobs(&opts).await;
         let projection = project(&opts, auth, caps, &resolved);
-        let request = build_request(&api_key, auth, &opts.model.id, caps, &projection);
+        let betas = assemble_betas(&opts.model.id, auth, caps, &projection).join(",");
+        tracing::debug!(betas = %betas, "Anthropic request betas");
+        let request = build_request(&api_key, auth, &betas, &projection.body);
         let bytes = sse::send(request, classify_error).await?;
         let state = AnthropicState::new(&opts.model.id, is_oauth, ri::declared_tools(&opts.messages), projection.wire);
         let made_before_sending = futures::stream::iter(
             projection.deviations.into_iter().map(|d| Ok(StreamEvent::Deviation(d))),
         );
-        Ok(Box::pin(made_before_sending.chain(sse::drive_sse_stream(bytes, state))))
+        let first_request = FirstRequest { api_key, auth, betas, body: projection.body };
+        Ok(Box::pin(made_before_sending.chain(stream_continuing_paused_turns(Box::pin(bytes), state, first_request))))
     }
 }
 
@@ -674,19 +679,16 @@ fn from_claude_code_name(name: &str, original_tools: &[ToolSchema]) -> String {
 
 // -- Request building --
 
-fn build_request(api_key: &str, auth: Auth, model_id: &str, caps: Capabilities, projection: &Projection) -> reqwest::RequestBuilder {
+fn build_request(api_key: &str, auth: Auth, betas: &str, body: &Value) -> reqwest::RequestBuilder {
     let url = "https://api.anthropic.com/v1/messages";
-
-    let beta_header = assemble_betas(model_id, auth, caps, projection).join(",");
-    tracing::debug!(betas = %beta_header, "Anthropic request betas");
-    tracing::trace!(url, body = %projection.body, "Anthropic API request");
+    tracing::trace!(url, body = %body, "Anthropic API request");
 
     let builder = reqwest::Client::new()
         .post(url)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
-        .header("anthropic-beta", beta_header);
+        .header("anthropic-beta", betas);
 
     match auth {
         Auth::Oauth => builder
@@ -694,11 +696,11 @@ fn build_request(api_key: &str, auth: Auth, model_id: &str, caps: Capabilities, 
             .header("anthropic-dangerous-direct-browser-access", "true")
             .header("user-agent", CLAUDE_CODE_USER_AGENT)
             .header("x-app", "cli")
-            .body(projection.body.to_string()),
+            .body(body.to_string()),
         Auth::ApiKey => builder
             .header("x-api-key", api_key)
             .header("user-agent", RI_USER_AGENT)
-            .body(projection.body.to_string()),
+            .body(body.to_string()),
     }
 }
 
@@ -851,7 +853,9 @@ struct WireMessage {
 /// blocks in its system message, so the array never changes across a session
 /// and earlier thinking stays bound to it. When any later declaration cannot
 /// go in place, the set in force at the end of the context is sent at the head
-/// instead, and every displaced declaration is reported.
+/// instead, and every displaced declaration is reported. The tools the API
+/// runs on its own side follow the client tools in the array on every
+/// request.
 fn project(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &media::ResolvedMap) -> Projection {
     let oauth = auth == Auth::Oauth;
     let (leading, rest) = projection::split_leading_system(&opts.messages);
@@ -970,10 +974,9 @@ fn project(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &med
         body["system"] = json!([{ "type": "text", "text": system }]);
     }
 
-    if !head_tools.is_empty() {
-        let tools: Vec<Value> = head_tools.iter().map(|t| tool_json(t, oauth)).collect();
-        body["tools"] = json!(tools);
-    }
+    let mut tools: Vec<Value> = head_tools.iter().map(|t| tool_json(t, oauth)).collect();
+    tools.extend(server_tools(&declarations, oauth));
+    body["tools"] = json!(tools);
 
     let thinking_on = opts.model.reasoning && apply_thinking(&mut body, opts.thinking, caps.thinking);
 
@@ -1063,6 +1066,38 @@ fn tool_json(t: &ToolSchema, oauth: bool) -> Value {
             "required": t.parameters.get("required").unwrap_or(&json!([]))
         }
     })
+}
+
+/// The tools Anthropic runs on its own side, as the `tools` array declares
+/// them: web search and web fetch. Every catalog model accepts both over
+/// OAuth (measured 2026-10-25). `allowed_callers` keeps each call a direct
+/// call of the model's: without it, Haiku 4.5 refuses these versions, and
+/// the other models run search and fetch from inside code execution, which
+/// ri leaves off because every code execution call failed on this account.
+/// A server tool whose name a client tool also uses is left out, so the
+/// client tool keeps the name.
+fn server_tools(declarations: &[ToolDeclaration<'_>], oauth: bool) -> Vec<Value> {
+    let tools = [
+        json!({ "type": "web_search_20260318", "name": "web_search", "allowed_callers": ["direct"] }),
+        json!({ "type": "web_fetch_20260318", "name": "web_fetch", "allowed_callers": ["direct"] }),
+    ];
+    tools
+        .into_iter()
+        .filter(|tool| {
+            let name = tool["name"].as_str().unwrap_or("");
+            let clash = declarations.iter().flat_map(|d| d.tools.iter()).find(|client| {
+                let wire_name = if oauth { to_claude_code_name(&client.name) } else { client.name.clone() };
+                wire_name.eq_ignore_ascii_case(name)
+            });
+            if let Some(client) = clash {
+                tracing::warn!(
+                    "the client tool [{}] has the name of Anthropic's server tool [{}], so ri leaves the server tool out of the request",
+                    client.name, name
+                );
+            }
+            clash.is_none()
+        })
+        .collect()
 }
 
 /// The thinking-config shape one model accepts. Anthropic split the API in
@@ -1188,11 +1223,19 @@ fn convert_message(
         // run as the system field and every later one through its own path.
         Role::User | Role::System => "user",
     };
+    let facets: Vec<Option<AnthropicBlockFacet>> = msg
+        .content
+        .iter()
+        .enumerate()
+        .map(|(block_index, block)| projection::read_facet(block, &msg.id, block_index))
+        .collect();
+    let paired = paired_server_calls(msg, &facets);
 
     let mut content: Vec<Value> = Vec::new();
     let mut blocks: Vec<usize> = Vec::new();
     for (block_index, block) in msg.content.iter().enumerate() {
-        let facet = projection::read_facet::<AnthropicBlockFacet>(block, &msg.id, block_index);
+        let facet = facets[block_index].as_ref();
+        let is_assistant = wire_role == Role::Assistant;
         let value = match &block.kind {
             // An error block is a note for the operator, never model input.
             BlockKind::Error { .. } => None,
@@ -1207,8 +1250,8 @@ fn convert_message(
                 deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ToolResultDemotedToText });
                 block.tool_as_text().map(|t| json!({ "type": "text", "text": t }))
             }
-            BlockKind::Thinking { thinking } => match check_thinking_is_readable(wire_role, target_model, facet.as_ref()) {
-                Ok(()) => build_wire_block_for_request(block, facet.as_ref(), msg, block_index, deviations),
+            BlockKind::Thinking { thinking } => match check_thinking_is_readable(wire_role, target_model, facet) {
+                Ok(()) => build_wire_block_for_request(block, facet, None, msg, block_index, deviations),
                 Err(reason) => match projection::thinking_as_text(thinking) {
                     Some(t) => {
                         deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText });
@@ -1220,7 +1263,52 @@ fn convert_message(
                     }
                 },
             },
-            _ => convert_content(block, facet.as_ref(), resolved, msg, block_index, deviations),
+            // Inside an assistant message the API accepts text that is only
+            // whitespace, and a cited answer arrives split into such blocks,
+            // so only empty text is left out there.
+            BlockKind::Text { text } if is_assistant => {
+                if text.is_empty() {
+                    None
+                } else {
+                    // The API requires each citation's encrypted index, which
+                    // only an Anthropic facet holds. Citations another API
+                    // wrote, or Anthropic's without their index, stay home.
+                    let citations = projection::read_facet::<Citations>(block, &msg.id, block_index).filter(|citations| {
+                        (0..citations.0.len()).all(|n| {
+                            facet.is_some_and(|f| f.encrypted_fields_by_pointer.contains_key(&format!("/citations/{n}/encrypted_index")))
+                        })
+                    });
+                    build_wire_block_for_request(block, facet, citations.as_ref(), msg, block_index, deviations)
+                }
+            }
+            // The API refuses an image or a document in an assistant message.
+            BlockKind::Blob { .. } if is_assistant => {
+                deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
+                Some(json!({ "type": "text", "text": block.as_text_or_placeholder() }))
+            }
+            BlockKind::ServerCall { .. }
+                if is_assistant
+                    && facet
+                        .and_then(|f| f.id.as_deref().or(f.tool_use_id.as_deref()))
+                        .is_some_and(|id| paired.contains(id)) =>
+            {
+                build_wire_block_for_request(block, facet, None, msg, block_index, deviations)
+            }
+            // A call without its result: the API stopped for a client call,
+            // or at the continuation cap, or the stream broke. Without the
+            // last line the model would read the call as one that found
+            // nothing.
+            BlockKind::ServerCall { name, input, output: None, is_error: false }
+                if facet.and_then(|f| f.id.as_deref()).is_some_and(|id| !paired.contains(id)) =>
+            {
+                deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ServerCallDemotedToText });
+                let call = projection::server_call_as_text(name, input.as_ref(), None, false);
+                Some(json!({ "type": "text", "text": format!("{call}\n[no result: Anthropic stopped before it returned a result for this call, so the call may not have run]") }))
+            }
+            BlockKind::UnparsedBlock { .. } if is_assistant && facet.is_some() => {
+                build_wire_block_for_request(block, facet, None, msg, block_index, deviations)
+            }
+            _ => convert_content(block, facet, resolved, msg, block_index, deviations),
         };
         if let Some(v) = value {
             content.push(v);
@@ -1229,6 +1317,28 @@ fn convert_message(
     }
 
     (json!({ "role": role, "content": content }), blocks)
+}
+
+/// The ids of the Anthropic server calls in a message whose call and result
+/// are both in it, each in a shape `build_wire_block` rebuilds. The API refuses a call without its result: a turn paused
+/// at the continuation cap, or a stream that broke, leaves one behind, and
+/// its pair goes as text.
+fn paired_server_calls<'a>(msg: &Message, facets: &'a [Option<AnthropicBlockFacet>]) -> HashSet<&'a str> {
+    let mut calls = HashSet::new();
+    let mut results = HashSet::new();
+    for (block, facet) in msg.content.iter().zip(facets) {
+        let (BlockKind::ServerCall { input, output, .. }, Some(facet)) = (&block.kind, facet) else { continue };
+        match (input, output, facet.id.as_deref(), facet.tool_use_id.as_deref()) {
+            (Some(_), None, Some(id), None) => {
+                calls.insert(id);
+            }
+            (None, Some(_), None, Some(id)) => {
+                results.insert(id);
+            }
+            _ => {}
+        }
+    }
+    calls.intersection(&results).copied().collect()
 }
 
 /// Whether a thinking block can go to the target model as the Anthropic
@@ -1267,21 +1377,24 @@ fn check_thinking_is_readable(role: Role, target_model: &str, facet: Option<&Ant
 fn build_wire_block_for_request(
     block: &ContentBlock,
     facet: Option<&AnthropicBlockFacet>,
+    citations: Option<&Citations>,
     msg: &Message,
     block_index: usize,
     deviations: &mut Vec<Deviation>,
 ) -> Option<Value> {
-    let value = build_wire_block(&block.kind, facet)?;
+    let value = build_wire_block(&block.kind, facet, citations)?;
     if facet.is_some_and(|f| f.rebuild_difference.is_some()) {
         deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::BlockChangedByRebuild });
     }
     Some(value)
 }
 
-/// The Anthropic wire form of one block, or `None` when Claude has nothing to
-/// receive. Claude rejects a text block without non-whitespace content, so a
-/// blank block is left out. Tool blocks and thinking blocks arrive here only
-/// once `convert_message` has settled their protocol form.
+/// The Anthropic wire form of a block that does not go as the content block
+/// it was, or `None` when Claude has nothing to receive: a block of a user
+/// message, a block nested in a tool result, or a block of another API.
+/// Claude rejects a user text block without non-whitespace content, so a
+/// blank one is left out. Tool blocks arrive here only once
+/// `convert_message` has settled their protocol form.
 fn convert_content(
     block: &ContentBlock,
     facet: Option<&AnthropicBlockFacet>,
@@ -1295,7 +1408,7 @@ fn convert_content(
             if text.trim().is_empty() {
                 return None;
             }
-            return build_wire_block_for_request(block, facet, msg, block_index, deviations);
+            json!({ "type": "text", "text": text })
         }
         BlockKind::Thinking { thinking } => {
             // A thinking block nested inside a tool result: text is all it
@@ -1324,7 +1437,7 @@ fn convert_content(
                 json!({ "type": "text", "text": block.as_text_or_placeholder() })
             }
         },
-        BlockKind::ToolUse { .. } => return build_wire_block_for_request(block, facet, msg, block_index, deviations),
+        BlockKind::ToolUse { .. } => return build_wire_block_for_request(block, facet, None, msg, block_index, deviations),
         BlockKind::ToolResult { tool_use_id, content, is_error, .. } => {
             let content_json: Vec<Value> = content
                 .iter()
@@ -1337,6 +1450,14 @@ fn convert_content(
                 "is_error": is_error,
             })
         }
+        BlockKind::ServerCall { name, input, output, is_error } => {
+            deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ServerCallDemotedToText });
+            json!({ "type": "text", "text": projection::server_call_as_text(name, input.as_ref(), output.as_ref(), *is_error) })
+        }
+        BlockKind::UnparsedBlock { .. } => {
+            deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::UnparsedBlockDropped });
+            return None;
+        }
         BlockKind::Error { .. } | BlockKind::Tools { .. } => return None,
     };
     Some(value)
@@ -1344,8 +1465,9 @@ fn convert_content(
 
 /// What an Anthropic content block holds beyond ri's canonical kind: the
 /// fields the API needs back on a later turn, and the model that wrote the
-/// block. A thinking block always carries one. A text or tool-use block
-/// carries one only when its rebuild differed.
+/// block. Every thinking, server, and unparsed block carries one. A text or
+/// tool-use block carries one only when it has encrypted citation data or
+/// its rebuild differed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct AnthropicBlockFacet {
     /// The model that served the reply, as `message_start` names it.
@@ -1357,6 +1479,18 @@ struct AnthropicBlockFacet {
     /// holds it goes back as `redacted_thinking`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     redacted_thinking_data: Option<String>,
+    /// The `id` of a `server_tool_use` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    /// The `tool_use_id` of a server tool's result block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_use_id: Option<String>,
+    /// Every string field named `encrypted_*` in the block, by its JSON
+    /// Pointer into the content block: the encrypted page of a search
+    /// result, a citation's `encrypted_index`. Only Anthropic reads them, so
+    /// they stay out of the canonical content and go back at their place.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    encrypted_fields_by_pointer: BTreeMap<String, String>,
     /// How ri's rebuild of the block differed from what the API sent, one
     /// difference per line. Each request that sends the rebuild reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1367,55 +1501,174 @@ impl Facet for AnthropicBlockFacet {
     const KEY: &'static str = "anthropic-messages";
 }
 
-/// Read one finished Anthropic content block into ri's kind and the
-/// Anthropic facet, or `None` for a type ri does not read.
-fn parse_wire_block(wire_block: &Value, served_model: &str) -> Option<(BlockKind, Option<AnthropicBlockFacet>)> {
-    let field = |name: &str| wire_block[name].as_str().unwrap_or("").to_string();
-    let facet = |signature: Option<String>, redacted_thinking_data: Option<String>| AnthropicBlockFacet {
-        model: served_model.to_string(),
-        signature,
-        redacted_thinking_data,
-        rebuild_difference: None,
-    };
-    match wire_block["type"].as_str()? {
-        "text" => Some((BlockKind::Text { text: field("text") }, None)),
-        "thinking" => {
-            let signature = Some(field("signature")).filter(|s| !s.is_empty());
-            Some((BlockKind::Thinking { thinking: field("thinking") }, Some(facet(signature, None))))
+impl AnthropicBlockFacet {
+    fn new(model: &str) -> Self {
+        Self {
+            model: model.to_string(),
+            signature: None,
+            redacted_thinking_data: None,
+            id: None,
+            tool_use_id: None,
+            encrypted_fields_by_pointer: BTreeMap::new(),
+            rebuild_difference: None,
         }
-        "redacted_thinking" => {
-            let data = Some(field("data")).filter(|d| !d.is_empty());
-            Some((BlockKind::Thinking { thinking: String::new() }, Some(facet(None, data))))
-        }
-        "tool_use" => Some((
-            BlockKind::ToolUse { id: field("id"), name: field("name"), input: wire_block["input"].clone() },
-            None,
-        )),
-        _ => None,
     }
 }
 
+/// Read one finished Anthropic content block into ri's kind, the Anthropic
+/// facet, and the citations of a text block. A `server_tool_use` block and
+/// each `*_tool_result` block become a server call; a block of a type ri does
+/// not read is kept whole as an unparsed block.
+fn parse_wire_block(wire_block: &Value, served_model: &str) -> (BlockKind, Option<AnthropicBlockFacet>, Option<Citations>) {
+    let field = |name: &str| wire_block[name].as_str().unwrap_or("").to_string();
+    let mut facet = AnthropicBlockFacet::new(served_model);
+    match wire_block["type"].as_str().unwrap_or("") {
+        "text" => {
+            let citations = parse_citations(wire_block, &mut facet);
+            let facet = (!facet.encrypted_fields_by_pointer.is_empty()).then_some(facet);
+            (BlockKind::Text { text: field("text") }, facet, citations)
+        }
+        "thinking" => {
+            facet.signature = Some(field("signature")).filter(|s| !s.is_empty());
+            (BlockKind::Thinking { thinking: field("thinking") }, Some(facet), None)
+        }
+        "redacted_thinking" => {
+            facet.redacted_thinking_data = Some(field("data")).filter(|d| !d.is_empty());
+            (BlockKind::Thinking { thinking: String::new() }, Some(facet), None)
+        }
+        "tool_use" => (
+            BlockKind::ToolUse { id: field("id"), name: field("name"), input: wire_block["input"].clone() },
+            None,
+            None,
+        ),
+        "server_tool_use" => {
+            facet.id = Some(field("id"));
+            let kind = BlockKind::ServerCall { name: field("name"), input: Some(wire_block["input"].clone()), output: None, is_error: false };
+            (kind, Some(facet), None)
+        }
+        result_type if result_type.ends_with("_tool_result") && result_type != "tool_result" => {
+            let mut output = wire_block["content"].clone();
+            take_encrypted_fields(&mut output, "/content", &mut facet.encrypted_fields_by_pointer);
+            let is_error = output["type"].as_str().is_some_and(|t| t.ends_with("_error"));
+            facet.tool_use_id = Some(field("tool_use_id"));
+            let name = result_type.trim_end_matches("_tool_result").to_string();
+            (BlockKind::ServerCall { name, input: None, output: Some(output), is_error }, Some(facet), None)
+        }
+        _ => (BlockKind::UnparsedBlock { original_json: wire_block.clone() }, Some(facet), None),
+    }
+}
+
+/// The web citations of a text block, with each `encrypted_index` moved to
+/// the facet. A citation of any other type is not read; the rebuild check
+/// reports its loss.
+fn parse_citations(wire_block: &Value, facet: &mut AnthropicBlockFacet) -> Option<Citations> {
+    let mut citations = Vec::new();
+    for citation in wire_block["citations"].as_array()?.iter().filter(|c| c["type"] == "web_search_result_location") {
+        if let Some(index) = citation["encrypted_index"].as_str() {
+            let pointer = format!("/citations/{}/encrypted_index", citations.len());
+            facet.encrypted_fields_by_pointer.insert(pointer, index.to_string());
+        }
+        citations.push(Citation {
+            cited_text: citation["cited_text"].as_str().unwrap_or("").to_string(),
+            url: citation["url"].as_str().unwrap_or("").to_string(),
+            title: citation["title"].as_str().map(String::from),
+        });
+    }
+    (!citations.is_empty()).then_some(Citations(citations))
+}
+
 /// The Anthropic content block for a block of a kind the API sends, built
-/// from the kind and the Anthropic facet, or `None` when the API has no form
-/// for it: a kind the API never sends, or a thinking block without a
-/// signature or redacted data, which the API never sends and refuses.
+/// from the kind, the Anthropic facet, and the citations, or `None` when the
+/// API has no form for it: a kind the API never sends, a thinking block
+/// without a signature or redacted data, or a server call without its id.
 /// Projection sends this form, and the rebuild check compares it with what
 /// the API sent, so the two cannot drift apart.
-fn build_wire_block(kind: &BlockKind, facet: Option<&AnthropicBlockFacet>) -> Option<Value> {
-    match kind {
-        BlockKind::Text { text } => Some(json!({ "type": "text", "text": text })),
+fn build_wire_block(kind: &BlockKind, facet: Option<&AnthropicBlockFacet>, citations: Option<&Citations>) -> Option<Value> {
+    let mut wire_block = match kind {
+        BlockKind::Text { text } => {
+            let mut wire_block = json!({ "type": "text", "text": text });
+            if let Some(Citations(list)) = citations.filter(|c| !c.0.is_empty()) {
+                let list: Vec<Value> = list
+                    .iter()
+                    .map(|c| {
+                        json!({ "type": "web_search_result_location", "cited_text": c.cited_text, "url": c.url, "title": c.title })
+                    })
+                    .collect();
+                wire_block["citations"] = json!(list);
+            }
+            wire_block
+        }
         BlockKind::Thinking { thinking } => {
             let facet = facet?;
             match (facet.redacted_thinking_data.as_deref(), facet.signature.as_deref()) {
-                (Some(data), _) if !data.is_empty() => Some(json!({ "type": "redacted_thinking", "data": data })),
+                (Some(data), _) if !data.is_empty() => json!({ "type": "redacted_thinking", "data": data }),
                 (_, Some(signature)) if !signature.is_empty() => {
-                    Some(json!({ "type": "thinking", "thinking": thinking, "signature": signature }))
+                    json!({ "type": "thinking", "thinking": thinking, "signature": signature })
                 }
-                _ => None,
+                _ => return None,
             }
         }
-        BlockKind::ToolUse { id, name, input } => Some(json!({ "type": "tool_use", "id": id, "name": name, "input": input })),
-        BlockKind::Tools { .. } | BlockKind::Blob { .. } | BlockKind::ToolResult { .. } | BlockKind::Error { .. } => None,
+        BlockKind::ToolUse { id, name, input } => json!({ "type": "tool_use", "id": id, "name": name, "input": input }),
+        BlockKind::ServerCall { name, input, output, .. } => {
+            let facet = facet?;
+            match (input, output, facet.id.as_deref(), facet.tool_use_id.as_deref()) {
+                (Some(input), None, Some(id), _) => json!({ "type": "server_tool_use", "id": id, "name": name, "input": input }),
+                (None, Some(output), _, Some(tool_use_id)) => {
+                    json!({ "type": format!("{name}_tool_result"), "tool_use_id": tool_use_id, "content": output })
+                }
+                _ => return None,
+            }
+        }
+        BlockKind::UnparsedBlock { original_json } => original_json.clone(),
+        BlockKind::Tools { .. } | BlockKind::Blob { .. } | BlockKind::ToolResult { .. } | BlockKind::Error { .. } => return None,
+    };
+    if let Some(facet) = facet {
+        restore_encrypted_fields(&mut wire_block, &facet.encrypted_fields_by_pointer);
+    }
+    Some(wire_block)
+}
+
+/// Move every string field named `encrypted_*` out of `value` into `taken`,
+/// keyed by its JSON Pointer. `pointer` is the pointer of `value` itself.
+fn take_encrypted_fields(value: &mut Value, pointer: &str, taken: &mut BTreeMap<String, String>) {
+    match value {
+        Value::Object(fields) => {
+            let keys: Vec<String> = fields.keys().cloned().collect();
+            for key in keys {
+                let child = format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1"));
+                if key.starts_with("encrypted_") && fields[&key].is_string() {
+                    if let Some(Value::String(s)) = fields.remove(&key) {
+                        taken.insert(child, s);
+                    }
+                } else if let Some(v) = fields.get_mut(&key) {
+                    take_encrypted_fields(v, &child, taken);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                take_encrypted_fields(item, &format!("{pointer}/{i}"), taken);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Put each field `take_encrypted_fields` moved out back at its pointer. A
+/// pointer whose parent object is gone is logged and skipped.
+fn restore_encrypted_fields(wire_block: &mut Value, fields: &BTreeMap<String, String>) {
+    for (pointer, value) in fields {
+        let Some((parent, key)) = pointer.rsplit_once('/') else { continue };
+        let key = key.replace("~1", "/").replace("~0", "~");
+        match wire_block.pointer_mut(parent).and_then(Value::as_object_mut) {
+            Some(object) => {
+                object.insert(key, Value::String(value.clone()));
+            }
+            None => tracing::warn!(
+                "ri could not put the encrypted Anthropic field [{}] back into its block, because the block has no object at [{}]",
+                pointer, parent
+            ),
+        }
     }
 }
 
@@ -1449,26 +1702,169 @@ fn classify_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> ApiEr
 
 // -- SSE interpretation --
 
+/// How many times ri continues one paused turn before it ends the reply
+/// paused.
+const MAX_CONTINUATIONS: usize = 10;
+
+/// How many times ri retries a continuation request the API refused with a
+/// transient error.
+const MAX_CONTINUATION_SEND_RETRIES: u64 = 3;
+
+type ResponseBytes = Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>;
+
+/// The parts of the first request that every continuation of a paused
+/// turn reuses.
+struct FirstRequest {
+    api_key: String,
+    auth: Auth,
+    betas: String,
+    body: Value,
+}
+
+/// The events of one turn, continued while the API pauses it.
+///
+/// Anthropic pauses a long run of server tool calls with the stop reason
+/// `pause_turn`. The next request is the first request again with every
+/// content block of the turn so far as a trailing assistant message, and the
+/// reply goes on where it stopped: it opens with the result of the call the
+/// pause left pending (verified live 2026-10-25). The caller sees one reply:
+/// the blocks of every request in order, one usage record, and the last stop
+/// reason. A failure after the first request ends the reply with an error
+/// note and the stop reason `pause_turn`, so the earlier requests' work is
+/// kept. A failure in the first request is returned as the error it is, as
+/// for any turn.
+fn stream_continuing_paused_turns(
+    first_response: ResponseBytes,
+    mut state: AnthropicState,
+    first_request: FirstRequest,
+) -> impl futures::Stream<Item = Result<StreamEvent, ApiError>> + Send {
+    async_stream::stream! {
+        let mut response = first_response;
+        let mut continuations = 0;
+        'requests: loop {
+            let events = sse::parse_sse_events(response);
+            tokio::pin!(events);
+            while let Some(sse) = events.next().await {
+                let interpreted = match sse {
+                    Ok(sse) => state.interpret(&sse),
+                    Err(e) => vec![Err(e)],
+                };
+                for item in interpreted {
+                    match item {
+                        Ok(event) => yield Ok(event),
+                        Err(e) if continuations == 0 => {
+                            yield Err(e);
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!("Anthropic failed while ri continued a paused turn, so the reply stops early: {}", e.display_chain());
+                            yield Ok(StreamEvent::Error(format!(
+                                "Anthropic failed while continuing this paused turn, so the reply stops early: {}",
+                                e.display_chain()
+                            )));
+                            state.stop_reason = Some(StopReason::PauseTurn);
+                            break 'requests;
+                        }
+                    }
+                }
+            }
+            if continuations > 0 && state.requests_finished < state.requests_sent {
+                tracing::warn!("the stream ended before Anthropic finished a continuation of a paused turn, so the reply stops early");
+                yield Ok(StreamEvent::Error(
+                    "The stream ended before Anthropic finished continuing this paused turn, so the reply stops early".into(),
+                ));
+                state.stop_reason = Some(StopReason::PauseTurn);
+                break;
+            }
+            if !state.is_paused() {
+                break;
+            }
+            if continuations == MAX_CONTINUATIONS {
+                tracing::warn!(
+                    "Anthropic paused the turn again after ri continued it {} times, so ri stops and the reply ends paused",
+                    MAX_CONTINUATIONS
+                );
+                break;
+            }
+            continuations += 1;
+            tracing::info!(
+                "Anthropic paused the turn, so ri continues it (continuation {} of at most {})",
+                continuations, MAX_CONTINUATIONS
+            );
+            let body = state.begin_continuation(&first_request.body);
+            match send_continuation(&first_request, &body).await {
+                Ok(bytes) => response = bytes,
+                Err(e) => {
+                    tracing::warn!("Anthropic refused to continue a paused turn, so the reply stops early: {}", e.display_chain());
+                    yield Ok(StreamEvent::Error(format!(
+                        "Anthropic refused to continue this paused turn, so the reply stops early: {}",
+                        e.display_chain()
+                    )));
+                    state.stop_reason = Some(StopReason::PauseTurn);
+                    break;
+                }
+            }
+        }
+        for item in state.finish() {
+            yield item;
+        }
+    }
+}
+
+/// Send one continuation request, riding out a transient refusal with the
+/// API's retry delay, or a growing delay when it names none.
+async fn send_continuation(first_request: &FirstRequest, body: &Value) -> Result<ResponseBytes, ApiError> {
+    let mut retries = 0;
+    loop {
+        let request = build_request(&first_request.api_key, first_request.auth, &first_request.betas, body);
+        match sse::send(request, classify_error).await {
+            Ok(bytes) => return Ok(Box::pin(bytes)),
+            Err(ApiError::Retryable { retry_after_ms, source }) if retries < MAX_CONTINUATION_SEND_RETRIES => {
+                retries += 1;
+                let delay = Duration::from_millis(retry_after_ms.max(2_000 * retries).min(60_000));
+                tracing::warn!(
+                    "Anthropic refused a continuation of a paused turn for now, so ri waits [{:?}] and tries again (retry {} of {}): {}",
+                    delay, retries, MAX_CONTINUATION_SEND_RETRIES, source
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 struct AnthropicState {
     /// Each content block the API is still sending, by its index.
     partial_wire_blocks: HashMap<usize, PartialWireBlock>,
+    /// Every content block the API finished in this turn, as it sent it,
+    /// for the next request of a paused turn.
+    finished_wire_blocks: Vec<Value>,
     /// The model serving the reply: the requested model until
     /// `message_start` names the one that serves it.
     served_model: String,
+    /// The usage of the latest request.
     usage: Usage,
     raw_usage: serde_json::Map<String, Value>,
+    /// The output tokens of the turn's earlier requests.
+    earlier_output_tokens: u64,
+    /// The stop reason of the latest request that named one.
+    stop_reason: Option<StopReason>,
+    /// How many requests of the turn ri has sent, and how many of them the
+    /// API finished with `message_stop`.
+    requests_sent: usize,
+    requests_finished: usize,
     is_oauth: bool,
     /// The tools in force, for mapping a Claude Code tool name back to ri's.
     declared_tools: Vec<ToolSchema>,
     /// Wire position back to context position, for the API's transformation
-    /// report.
+    /// report on the first request.
     wire: Vec<WireMessage>,
 }
 
 /// A content block the API is still sending: the `content_block` from its
 /// start event with the text, thinking, signature, and citation deltas
-/// applied, the tool input as the JSON text streamed so far, and the type of
-/// each delta ri did not apply.
+/// applied, the input as the JSON text streamed so far, and the type of each
+/// delta ri did not apply.
 struct PartialWireBlock {
     wire_block: Value,
     input_json: String,
@@ -1479,9 +1875,14 @@ impl AnthropicState {
     fn new(requested_model: &str, is_oauth: bool, declared_tools: Vec<ToolSchema>, wire: Vec<WireMessage>) -> Self {
         Self {
             partial_wire_blocks: HashMap::new(),
+            finished_wire_blocks: Vec::new(),
             served_model: requested_model.to_string(),
             usage: Usage::default(),
             raw_usage: serde_json::Map::new(),
+            earlier_output_tokens: 0,
+            stop_reason: None,
+            requests_sent: 1,
+            requests_finished: 0,
             is_oauth,
             declared_tools,
             wire,
@@ -1494,17 +1895,39 @@ impl AnthropicState {
         from_claude_code_name(&name, &self.declared_tools)
     }
 
+    /// Whether the latest request finished with the API pausing the turn.
+    fn is_paused(&self) -> bool {
+        self.requests_finished == self.requests_sent && self.stop_reason == Some(StopReason::PauseTurn)
+    }
+
+    /// Ready the state for the next request of a paused turn, and return
+    /// that request's body: the first request's body with every content block
+    /// of the turn so far as a trailing assistant message.
+    fn begin_continuation(&mut self, first_body: &Value) -> Value {
+        self.earlier_output_tokens += self.usage.output_tokens;
+        self.usage.output_tokens = 0;
+        self.requests_sent += 1;
+        self.partial_wire_blocks.clear();
+        self.stop_reason = None;
+        let mut body = first_body.clone();
+        if let Some(messages) = body["messages"].as_array_mut() {
+            messages.push(json!({ "role": "assistant", "content": self.finished_wire_blocks }));
+        }
+        body
+    }
+
     /// Turn a content block the API has closed into ri's block, and check
     /// that the block rebuilds into what the API sent. A difference, or a
-    /// delta ri did not apply, is logged and recorded in the facet. A call
-    /// whose input is not complete JSON becomes an error block, so no harness
-    /// runs it. `None` for a type ri does not read.
-    fn finish_wire_block(&self, partial_wire_block: PartialWireBlock) -> Option<ContentBlock> {
+    /// delta ri did not apply, is logged and recorded in the facet. A client
+    /// call whose input is not complete JSON becomes an error block, so no
+    /// harness runs it.
+    fn finish_wire_block(&mut self, partial_wire_block: PartialWireBlock) -> ContentBlock {
         let PartialWireBlock { mut wire_block, input_json, unread_delta_types } = partial_wire_block;
-        if wire_block["type"] == "tool_use" && !input_json.is_empty() {
-            match serde_json::from_str::<Value>(&input_json) {
-                Ok(input) => wire_block["input"] = input,
-                Err(e) => {
+        let mut can_go_back = true;
+        if !input_json.is_empty() {
+            let input = match serde_json::from_str::<Value>(&input_json) {
+                Ok(input) => input,
+                Err(e) if wire_block["type"] == "tool_use" => {
                     let name = self.remap_tool_name(wire_block["name"].as_str().unwrap_or("").to_string());
                     tracing::warn!(
                         "Anthropic closed the call to [{}] while its input was not complete JSON, \
@@ -1512,13 +1935,35 @@ impl AnthropicState {
                         name, e
                     );
                     let id = wire_block["id"].as_str().unwrap_or("");
-                    return Some(ContentBlock::error_for_unfinished_tool_call(id, name, input_json));
+                    return ContentBlock::error_for_unfinished_tool_call(id, name, input_json);
                 }
+                Err(e) => {
+                    tracing::warn!(
+                        "Anthropic closed a [{}] block while its input was not complete JSON, so ri keeps the input as text \
+                         and leaves the block out of any continuation request: {}",
+                        wire_block["type"].as_str().unwrap_or(""), e
+                    );
+                    can_go_back = false;
+                    Value::String(input_json)
+                }
+            };
+            if let Some(fields) = wire_block.as_object_mut() {
+                fields.insert("input".into(), input);
             }
         }
+        if can_go_back {
+            self.finished_wire_blocks.push(wire_block.clone());
+        }
         self.normalize_wire_block(&mut wire_block);
-        let (kind, mut facet) = parse_wire_block(&wire_block, &self.served_model)?;
-        let rebuilt_wire_block = build_wire_block(&kind, facet.as_ref()).unwrap_or(Value::Null);
+        let wire_type = wire_block["type"].as_str().unwrap_or("").to_string();
+        let (kind, mut facet, citations) = parse_wire_block(&wire_block, &self.served_model);
+        if matches!(kind, BlockKind::UnparsedBlock { .. }) {
+            tracing::warn!(
+                "Anthropic sent a content block of unknown type [{}], which ri keeps whole, and only Anthropic reads it back",
+                wire_type
+            );
+        }
+        let rebuilt_wire_block = build_wire_block(&kind, facet.as_ref(), citations.as_ref()).unwrap_or(Value::Null);
         let mut differences: Vec<String> = unread_delta_types
             .iter()
             .map(|t| format!("a [{t}] delta is missing from ri's form, because ri does not read that type"))
@@ -1529,35 +1974,37 @@ impl AnthropicState {
             tracing::warn!(
                 "Anthropic sent a [{}] block that ri does not rebuild exactly, so later requests send ri's form. \
                  Each line compares what Anthropic sent (expected) with ri's form (found):\n{}",
-                wire_block["type"].as_str().unwrap_or(""), difference
+                wire_type, difference
             );
-            facet
-                .get_or_insert_with(|| AnthropicBlockFacet {
-                    model: self.served_model.clone(),
-                    signature: None,
-                    redacted_thinking_data: None,
-                    rebuild_difference: None,
-                })
-                .rebuild_difference = Some(difference);
+            facet.get_or_insert_with(|| AnthropicBlockFacet::new(&self.served_model)).rebuild_difference = Some(difference);
         }
         let mut block = ContentBlock::from(kind);
         if let Some(facet) = facet {
             if let Err(e) = block.set_facet(&facet) {
-                tracing::error!(
-                    "ri could not store the Anthropic facet of a [{}] block: {}",
-                    wire_block["type"].as_str().unwrap_or(""), e
-                );
+                tracing::error!("ri could not store the Anthropic facet of a [{}] block: {}", wire_type, e);
             }
         }
-        Some(block)
+        if let Some(citations) = citations {
+            if let Err(e) = block.set_facet(&citations) {
+                tracing::error!("ri could not store the citations of a [{}] block: {}", wire_type, e);
+            }
+        }
+        block
     }
 
     /// Bring a block the API sent to the form ri rebuilds, where the two
     /// differ only in how they write the same thing: a direct `caller` is the
-    /// default, an empty or null `citations` list is no list, and a tool's
-    /// name is ri's name rather than the Claude Code name sent over OAuth.
+    /// default, a null field of a citation is no field, an empty or null
+    /// `citations` list is no list, and a tool's name is ri's name rather
+    /// than the Claude Code name sent over OAuth.
     fn normalize_wire_block(&self, wire_block: &mut Value) {
         let Some(fields) = wire_block.as_object_mut() else { return };
+        if let Some(Value::Array(citations)) = fields.get_mut("citations") {
+            for citation in citations.iter_mut().filter_map(Value::as_object_mut) {
+                citation.retain(|key, value| key == "title" || !value.is_null());
+                citation.entry("title").or_insert(Value::Null);
+            }
+        }
         if fields.get("citations").is_some_and(|c| c.is_null() || c.as_array().is_some_and(|a| a.is_empty())) {
             fields.remove("citations");
         }
@@ -1645,6 +2092,8 @@ impl SseInterpreter for AnthropicState {
                 };
                 let index = parsed["index"].as_u64().unwrap_or(0) as usize;
                 let wire_block = parsed["content_block"].clone();
+                // A server block or a block of a type ri does not read
+                // arrives whole, at its stop event.
                 match wire_block["type"].as_str().unwrap_or("") {
                     "text" => out.push(Ok(StreamEvent::TextStart)),
                     "thinking" | "redacted_thinking" => out.push(Ok(StreamEvent::ThinkingStart)),
@@ -1653,10 +2102,7 @@ impl SseInterpreter for AnthropicState {
                         let name = self.remap_tool_name(wire_block["name"].as_str().unwrap_or("").to_string());
                         out.push(Ok(StreamEvent::ToolCallStart { id, name }));
                     }
-                    other => tracing::warn!(
-                        "Anthropic sent a content block of unknown type [{}], which ri leaves out of the reply",
-                        other
-                    ),
+                    _ => {}
                 }
                 self.partial_wire_blocks.insert(index, PartialWireBlock { wire_block, input_json: String::new(), unread_delta_types: Vec::new() });
             }
@@ -1690,13 +2136,15 @@ impl SseInterpreter for AnthropicState {
                             out.push(Ok(StreamEvent::ThinkingDelta(thinking.to_string())));
                         }
                     }
-                    "input_json_delta" if partial.wire_block["type"] == "tool_use" => {
+                    "input_json_delta" => {
                         let fragment = delta["partial_json"].as_str().unwrap_or("");
                         partial.input_json.push_str(fragment);
-                        out.push(Ok(StreamEvent::ToolCallDelta {
-                            id: partial.wire_block["id"].as_str().unwrap_or("").to_string(),
-                            json_fragment: fragment.to_string(),
-                        }));
+                        if partial.wire_block["type"] == "tool_use" {
+                            out.push(Ok(StreamEvent::ToolCallDelta {
+                                id: partial.wire_block["id"].as_str().unwrap_or("").to_string(),
+                                json_fragment: fragment.to_string(),
+                            }));
+                        }
                     }
                     "signature_delta" => {
                         append_text_to_field(&mut partial.wire_block, "signature", delta["signature"].as_str().unwrap_or(""));
@@ -1731,9 +2179,7 @@ impl SseInterpreter for AnthropicState {
                     tracing::warn!("Anthropic closed block [{}], which is not open", index);
                     return out;
                 };
-                if let Some(block) = self.finish_wire_block(partial) {
-                    out.push(Ok(StreamEvent::BlockEnd(block)));
-                }
+                out.push(Ok(StreamEvent::BlockEnd(self.finish_wire_block(partial))));
             }
 
             "message_start" => {
@@ -1771,8 +2217,12 @@ impl SseInterpreter for AnthropicState {
                     }
                     // The API's list of the thinking blocks it dropped from
                     // this request, present under the binding-controls beta.
-                    if let Some(list) = parsed.get("message").and_then(|m| m.get("input_transformations")) {
-                        out.extend(self.deviations_from_transformations(list));
+                    // A continuation's list names the same context blocks
+                    // again, so only the first request's is read.
+                    if self.requests_sent == 1 {
+                        if let Some(list) = parsed.get("message").and_then(|m| m.get("input_transformations")) {
+                            out.extend(self.deviations_from_transformations(list));
+                        }
                     }
                 }
             }
@@ -1789,52 +2239,45 @@ impl SseInterpreter for AnthropicState {
                     }
                     // After a server-side model fallback the final delta
                     // carries the serving model's list.
-                    if let Some(list) = parsed.get("input_transformations") {
-                        out.extend(self.deviations_from_transformations(list));
+                    if self.requests_sent == 1 {
+                        if let Some(list) = parsed.get("input_transformations") {
+                            out.extend(self.deviations_from_transformations(list));
+                        }
                     }
-                    // A refusal is an ordinary 200 with no content, so without
-                    // this the turn would end as an empty message and no one
-                    // would learn why. Retrying the same request draws the
-                    // same refusal, so it is an inline error, not an ApiError.
-                    match parsed["delta"]["stop_reason"].as_str() {
-                        Some("refusal") => {
-                            let details = &parsed["delta"]["stop_details"];
-                            let category = details["category"].as_str().unwrap_or("none given");
-                            let explanation = details["explanation"].as_str().unwrap_or("no explanation given");
-                            tracing::warn!("the model refused the request (category [{}]): {}", category, explanation);
-                            out.push(Ok(StreamEvent::Error(format!(
-                                "The model refused this request (refusal category [{}]): {}",
-                                category, explanation
-                            ))));
-                        }
-                        Some("max_tokens") => {
-                            tracing::warn!("the model stopped at the output token limit (stop reason [max_tokens])");
-                            out.push(Ok(StreamEvent::Error(
-                                "The model reached the output token limit, so this reply is cut off (stop reason [max_tokens])".into(),
-                            )));
-                        }
-                        Some("model_context_window_exceeded") => {
-                            tracing::warn!("the model stopped at the end of its context window (stop reason [model_context_window_exceeded])");
-                            out.push(Ok(StreamEvent::Error(
-                                "The model reached the end of its context window, so this reply is cut off (stop reason [model_context_window_exceeded])".into(),
-                            )));
-                        }
-                        _ => {}
+                    if let Some(word) = parsed["delta"]["stop_reason"].as_str() {
+                        let reason = match word {
+                            "end_turn" | "tool_use" | "stop_sequence" => StopReason::EndTurn,
+                            "pause_turn" => StopReason::PauseTurn,
+                            "max_tokens" | "model_context_window_exceeded" => {
+                                tracing::info!("the model stopped before the end of its reply (stop reason [{}])", word);
+                                StopReason::MaxTokens
+                            }
+                            // A refusal is an ordinary 200 with no content.
+                            // Its explanation is kept as an error block,
+                            // because the stop reason alone does not say why.
+                            "refusal" => {
+                                let details = &parsed["delta"]["stop_details"];
+                                let category = details["category"].as_str().unwrap_or("none given");
+                                let explanation = details["explanation"].as_str().unwrap_or("no explanation given");
+                                tracing::warn!("the model refused the request (category [{}]): {}", category, explanation);
+                                out.push(Ok(StreamEvent::Error(format!(
+                                    "The model refused this request (refusal category [{}]): {}",
+                                    category, explanation
+                                ))));
+                                StopReason::Refusal
+                            }
+                            other => {
+                                tracing::warn!("Anthropic ended the reply with the stop reason [{}], which ri does not know", other);
+                                StopReason::Unrecognized(other.to_string())
+                            }
+                        };
+                        self.stop_reason = Some(reason);
                     }
                 }
             }
 
             "ping" => {}
-            "message_stop" => {
-                if !self.raw_usage.is_empty() {
-                    self.usage.extras = Some(Value::Object(self.raw_usage.clone()));
-                }
-                let u = &self.usage;
-                if u.input_tokens > 0 || u.output_tokens > 0 {
-                    out.push(Ok(StreamEvent::Usage(u.clone())));
-                }
-                out.push(Ok(StreamEvent::Done));
-            }
+            "message_stop" => self.requests_finished += 1,
 
             "error" => {
                 // A mid-stream error event -- classify it with the same shared
@@ -1846,6 +2289,30 @@ impl SseInterpreter for AnthropicState {
             other => tracing::warn!("Anthropic sent a stream event of unknown type [{}], which ri ignores", other),
         }
 
+        out
+    }
+
+    /// The end of the turn: one usage record with the output of every
+    /// request, the stop reason, and `Done`. Nothing when no request was
+    /// finished, because the stream broke before the reply was complete.
+    fn finish(&mut self) -> Vec<Result<StreamEvent, ApiError>> {
+        if self.requests_finished == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut usage = self.usage.clone();
+        usage.output_tokens += self.earlier_output_tokens;
+        if !self.raw_usage.is_empty() {
+            usage.extras = Some(Value::Object(self.raw_usage.clone()));
+        }
+        if usage.input_tokens > 0 || usage.output_tokens > 0 {
+            out.push(Ok(StreamEvent::Usage(usage)));
+        }
+        match &self.stop_reason {
+            Some(reason) => out.push(Ok(StreamEvent::StopReason(reason.clone()))),
+            None => tracing::warn!("Anthropic finished the reply without a stop reason"),
+        }
+        out.push(Ok(StreamEvent::Done));
         out
     }
 }
@@ -1878,12 +2345,7 @@ mod tests {
     fn signed(model: &str) -> ContentBlock {
         let mut block = ContentBlock::thinking("hm");
         block
-            .set_facet(&AnthropicBlockFacet {
-                model: model.into(),
-                signature: Some("c2ln".into()),
-                redacted_thinking_data: None,
-                rebuild_difference: None,
-            })
+            .set_facet(&AnthropicBlockFacet { signature: Some("c2ln".into()), ..AnthropicBlockFacet::new(model) })
             .unwrap();
         block
     }
@@ -1901,9 +2363,13 @@ mod tests {
             messages,
             thinking: ThinkingLevel::Medium,
             max_tokens: None,
-            native_tools: false,
             blobs: Arc::new(ri::Blobs::new(dir).unwrap()),
         }
+    }
+
+    /// The names of the client tools in a request's `tools` array.
+    fn client_tool_names(body: &Value) -> Vec<&str> {
+        body["tools"].as_array().unwrap().iter().filter(|t| t.get("type").is_none()).map(|t| t["name"].as_str().unwrap()).collect()
     }
 
     fn projected(model_id: &str, messages: Vec<Message>) -> Projection {
@@ -1929,7 +2395,12 @@ mod tests {
         let p = projected("claude-opus-5-5", messages.clone());
         let body = &p.body;
         assert_eq!(body["system"][0]["text"], "Be terse.");
-        assert_eq!(body["tools"].as_array().unwrap().len(), 2, "head tools stay as first declared");
+        assert_eq!(client_tool_names(body), vec!["read", "exec"], "head tools stay as first declared");
+        let server_tools: Vec<&Value> = body["tools"].as_array().unwrap().iter().skip(2).collect();
+        assert_eq!(server_tools, vec![
+            &json!({ "type": "web_search_20260318", "name": "web_search", "allowed_callers": ["direct"] }),
+            &json!({ "type": "web_fetch_20260318", "name": "web_fetch", "allowed_callers": ["direct"] }),
+        ]);
         let wire = body["messages"].as_array().unwrap();
         assert_eq!(wire.len(), 4);
         let last = &wire[3];
@@ -1945,7 +2416,7 @@ mod tests {
 
         let p = projected("claude-opus-4-7", messages);
         let body = &p.body;
-        assert_eq!(body["tools"].as_array().unwrap().len(), 1, "flattened to the set in force");
+        assert_eq!(client_tool_names(body), vec!["read"], "flattened to the set in force");
         let wire = body["messages"].as_array().unwrap();
         assert_eq!(wire[3]["role"], "user");
         assert!(wire[3]["content"][0]["text"].as_str().unwrap().starts_with("<system-message>"));
@@ -1962,7 +2433,7 @@ mod tests {
     #[test]
     fn grafted_context_from_several_producers() {
         let messages = vec![
-            system(vec![ContentBlock::text("Be terse.")]),
+            system(vec![ContentBlock::text("Be terse."), ContentBlock::tools(vec![schema("web_fetch")])]),
             user("go"),
             assistant(vec![
                 attach_meta(ContentBlock::thinking("hm"), json!({ "gemini-generate-content": { "thought_signature": "c2ln", "model": "gemini-3.1-pro-preview" } })),
@@ -1981,6 +2452,8 @@ mod tests {
             assistant(vec![signed("claude-opus-5-5"), ContentBlock::tool_result_text("toolu_9", "ok", false, None)]),
         ];
         let p = projected("claude-opus-5-5", messages);
+        let tool_names: Vec<&str> = p.body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(tool_names, vec!["web_fetch", "web_search"], "the client tool keeps its name, and the server tool of that name is left out");
         let wire = p.body["messages"].as_array().unwrap();
         assert_eq!(wire[1]["content"][0]["text"], "[thinking: hm]", "a Gemini signature never goes to Claude");
         assert_eq!(wire[2]["content"].as_array().unwrap().len(), 1, "an empty OpenAI item is dropped");
@@ -2107,7 +2580,7 @@ data: {"type":"message_stop"}
 
     fn streamed(sse: &str, requested_model: &str, declared_tools: Vec<ToolSchema>) -> ri::Reply {
         let mut parser = sse::SseParser::new();
-        let mut events = parser.feed(sse);
+        let mut events = parser.feed(sse.as_bytes());
         events.extend(parser.flush());
         let mut state = AnthropicState::new(requested_model, true, declared_tools, Vec::new());
         let mut accumulator = ri::StreamAccumulator::new();
@@ -2115,6 +2588,9 @@ data: {"type":"message_stop"}
             for e in state.interpret(event) {
                 accumulator.feed(&e.unwrap());
             }
+        }
+        for e in state.finish() {
+            accumulator.feed(&e.unwrap());
         }
         accumulator.finish()
     }
@@ -2126,6 +2602,7 @@ data: {"type":"message_stop"}
     #[test]
     fn streamed_reply_sent_back_to_its_model_and_an_older_one() {
         let reply = streamed(STREAMED_REPLY, "claude-opus-5-5", vec![schema("read")]);
+        assert_eq!(reply.stop_reason, Some(StopReason::EndTurn), "a stop for client calls ends the turn");
         let kinds: Vec<serde_json::Value> = reply.content.iter().map(|b| serde_json::to_value(&b.kind).unwrap()).collect();
         assert_eq!(kinds, vec![
             json!({ "type": "thinking", "thinking": "Two cities, two calls." }),
@@ -2237,16 +2714,22 @@ data: {"type":"message_stop"}
     /// An answer whose text cites a search result and carries a delta ri
     /// does not read, then a redacted block without data, cut off by the
     /// token limit inside a call. The empty text block is left out, the cited
-    /// text records both differences and goes back in ri's form with a
-    /// report, the redacted block never goes back without its data, and the
-    /// call Anthropic closed with half its input becomes an error that never
-    /// runs.
+    /// text keeps its citation and records the unread delta, so it goes back
+    /// in ri's form with a report, the redacted block never goes back
+    /// without its data, and the call Anthropic closed with half its input
+    /// becomes an error that never runs. The cut-off itself is the stop
+    /// reason, not an error block.
     #[test]
     fn answer_with_a_citation_cut_off_inside_a_call() {
         let reply = streamed(ANSWER_CUT_OFF_INSIDE_A_CALL, "claude-opus-5-5", vec![schema("read")]);
         assert_eq!(serde_json::to_value(&reply.content[0].kind).unwrap(), json!({ "type": "text", "text": "Rust 1.99.1 is the latest." }));
-        let difference = reply.content[0].facet::<AnthropicBlockFacet>().unwrap().unwrap().rebuild_difference.unwrap();
-        assert!(difference.contains("[emphasis_delta]") && difference.contains("[/citations] is missing"), "{difference}");
+        assert_eq!(reply.stop_reason, Some(StopReason::MaxTokens));
+        let facet = reply.content[0].facet::<AnthropicBlockFacet>().unwrap().unwrap();
+        let difference = facet.rebuild_difference.unwrap();
+        assert_eq!(difference, "a [emphasis_delta] delta is missing from ri's form, because ri does not read that type");
+        assert_eq!(facet.encrypted_fields_by_pointer.get("/citations/0/encrypted_index").map(String::as_str), Some("Eo8BCioIAhgB"));
+        let citations = reply.content[0].facet::<Citations>().unwrap().unwrap();
+        assert_eq!(citations.0, vec![Citation { cited_text: "Rust 1.99.1".into(), url: "https://example.com".into(), title: Some("Example".into()) }]);
         let redacted = reply.content[1].facet::<AnthropicBlockFacet>().unwrap().unwrap();
         assert!(redacted.redacted_thinking_data.is_none() && redacted.rebuild_difference.is_some(), "{redacted:?}");
         match &reply.content[2].kind {
@@ -2257,14 +2740,220 @@ data: {"type":"message_stop"}
             other => panic!("expected an error block, got {other:?}"),
         }
         assert!(!reply.content.iter().any(|b| matches!(b.kind, BlockKind::ToolUse { .. })), "the cut-off call must not run");
+        assert_eq!(reply.content.len(), 3, "the token limit writes no error block of its own");
 
         let reply_message = assistant(reply.content);
         let reply_id = reply_message.id.clone();
         let p = projected("claude-opus-5-5", vec![user("latest rust?"), reply_message]);
-        assert_eq!(p.body["messages"][1]["content"], json!([{ "type": "text", "text": "Rust 1.99.1 is the latest." }]));
+        assert_eq!(p.body["messages"][1]["content"], json!([{
+            "type": "text",
+            "text": "Rust 1.99.1 is the latest.",
+            "citations": [{ "type": "web_search_result_location", "url": "https://example.com", "title": "Example", "cited_text": "Rust 1.99.1", "encrypted_index": "Eo8BCioIAhgB" }],
+        }]));
         assert_eq!(p.deviations, vec![
             Deviation { message: reply_id.clone(), block: Some(0), by: Side::Client, kind: DeviationKind::BlockChangedByRebuild },
             Deviation { message: reply_id, block: Some(1), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent } },
         ]);
+    }
+
+    /// The first request of a turn that searches, answers with a citation
+    /// split across blocks, starts a fetch, and is paused by the API.
+    const PAUSED_SEARCH: &str = r#"event: message_start
+data: {"type":"message_start","message":{"model":"claude-opus-5-5","id":"msg_3","type":"message","role":"assistant","content":[],"usage":{"input_tokens":100,"output_tokens":1},"input_transformations":[]}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\": \"rust\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","title":"Rust","url":"https://rust-lang.org","encrypted_content":"RW5jcnlwdGVk","page_age":null}],"caller":{"type":"direct"}}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Rust is "}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: content_block_start
+data: {"type":"content_block_start","index":3,"content_block":{"citations":[],"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","cited_text":"fast","url":"https://rust-lang.org","title":"Rust","encrypted_index":"SW5kZXg="}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"fast"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":3}
+
+event: content_block_start
+data: {"type":"content_block_start","index":4,"content_block":{"type":"text","text":" "}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":4}
+
+event: content_block_start
+data: {"type":"content_block_start","index":5,"content_block":{"type":"server_tool_use","id":"srvtoolu_2","name":"web_fetch","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":5,"delta":{"type":"input_json_delta","partial_json":"{\"url\":\"https://rust-lang.org\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":5}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"pause_turn"},"usage":{"output_tokens":50}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+    /// The continuation of `PAUSED_SEARCH`: the fetch's result, a block of a
+    /// type ri does not know, and the end of the answer.
+    const CONTINUED_SEARCH: &str = r#"event: message_start
+data: {"type":"message_start","message":{"model":"claude-opus-5-5","id":"msg_4","type":"message","role":"assistant","content":[],"usage":{"input_tokens":300,"output_tokens":1},"input_transformations":[{"type":"thinking_dropped","path":"messages.0.content.0","reason":"prefix_binding_mismatch"}]}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_fetch_result","url":"https://rust-lang.org","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Rust page"}}},"caller":{"type":"direct"}}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"container_upload","file_id":"file_1"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":"Done."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+    /// A paused turn continued once. The next request is the first body with
+    /// every block so far as Anthropic sent it, the reply is one record of
+    /// both requests, and its server blocks, citations, whitespace, and
+    /// unknown block go back to Claude as they arrived. A reply cut before
+    /// the pending fetch got its result sends that fetch as text, because the
+    /// API refuses a call without its result.
+    #[test]
+    fn search_answer_with_a_paused_fetch() {
+        let user_message = user("is rust fast?");
+        let first_body = json!({ "model": "claude-opus-5-5", "messages": [{ "role": "user", "content": [{ "type": "text", "text": "is rust fast?" }] }] });
+        let mut state = AnthropicState::new("claude-opus-5-5", true, vec![], vec![WireMessage { source: user_message.id.clone(), blocks: vec![0] }]);
+        let mut accumulator = ri::StreamAccumulator::new();
+        let mut feed = |state: &mut AnthropicState, sse: &str| {
+            let mut parser = sse::SseParser::new();
+            for event in parser.feed(sse.as_bytes()) {
+                for e in state.interpret(&event) {
+                    accumulator.feed(&e.unwrap());
+                }
+            }
+        };
+        feed(&mut state, PAUSED_SEARCH);
+        assert!(state.is_paused());
+        let body = state.begin_continuation(&first_body);
+        let sent = body["messages"][1].clone();
+        assert_eq!(sent["role"], "assistant");
+        assert_eq!(sent["content"].as_array().unwrap().len(), 6, "every block of the paused request goes back");
+        assert_eq!(sent["content"][0]["input"], json!({ "query": "rust" }));
+        assert_eq!(sent["content"][1]["caller"], json!({ "type": "direct" }), "blocks go back as Anthropic sent them");
+        feed(&mut state, CONTINUED_SEARCH);
+        for e in state.finish() {
+            accumulator.feed(&e.unwrap());
+        }
+        let reply = accumulator.finish();
+
+        assert_eq!(reply.stop_reason, Some(StopReason::EndTurn));
+        let usage = reply.usage.as_ref().unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (300, 70), "the last prompt, and the output of both requests");
+        assert!(reply.deviations.is_empty(), "a continuation's transformation report names the same blocks again: {:?}", reply.deviations);
+        let kinds: Vec<Value> = reply.content.iter().map(|b| serde_json::to_value(&b.kind).unwrap()).collect();
+        assert_eq!(kinds, vec![
+            json!({ "type": "server_call", "name": "web_search", "input": { "query": "rust" }, "is_error": false }),
+            json!({ "type": "server_call", "name": "web_search", "output": [{ "type": "web_search_result", "title": "Rust", "url": "https://rust-lang.org", "page_age": null }], "is_error": false }),
+            json!({ "type": "text", "text": "Rust is " }),
+            json!({ "type": "text", "text": "fast" }),
+            json!({ "type": "text", "text": " " }),
+            json!({ "type": "server_call", "name": "web_fetch", "input": { "url": "https://rust-lang.org" }, "is_error": false }),
+            json!({ "type": "server_call", "name": "web_fetch", "output": { "type": "web_fetch_result", "url": "https://rust-lang.org", "content": { "type": "document", "source": { "type": "text", "media_type": "text/plain", "data": "Rust page" } } }, "is_error": false }),
+            json!({ "type": "unparsed_block", "original_json": { "type": "container_upload", "file_id": "file_1" } }),
+            json!({ "type": "text", "text": "Done." }),
+        ]);
+        let facets: Vec<Option<AnthropicBlockFacet>> = reply.content.iter().map(|b| b.facet().map(Result::unwrap)).collect();
+        assert!(facets.iter().flatten().all(|f| f.rebuild_difference.is_none()), "{facets:?}");
+        assert_eq!(facets[1].as_ref().unwrap().encrypted_fields_by_pointer.get("/content/0/encrypted_content").map(String::as_str), Some("RW5jcnlwdGVk"));
+
+        let reply_message = assistant(reply.content.clone());
+        let p = projected("claude-haiku-4-5-20251001", vec![user_message.clone(), reply_message]);
+        let mut expected: Vec<Value> = sent["content"].as_array().unwrap().clone();
+        expected.extend(serde_json::from_str::<Vec<Value>>(r#"[
+            {"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_fetch_result","url":"https://rust-lang.org","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Rust page"}}}},
+            {"type":"container_upload","file_id":"file_1"},
+            {"type":"text","text":"Done."}
+        ]"#).unwrap());
+        for block in &mut expected {
+            block.as_object_mut().unwrap().remove("caller");
+        }
+        assert_eq!(p.body["messages"][1]["content"], json!(expected), "any Claude model gets the blocks as they arrived");
+        assert!(p.deviations.is_empty(), "{:?}", p.deviations);
+
+        let cut = assistant(reply.content[..6].to_vec());
+        let cut_id = cut.id.clone();
+        let p = projected("claude-opus-5-5", vec![user_message, cut]);
+        let sent = p.body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(sent[0]["type"], "server_tool_use", "the search still pairs with its result");
+        assert_eq!(sent[5], json!({ "type": "text", "text": "[server call: web_fetch] {\"url\":\"https://rust-lang.org\"}\n[no result: Anthropic stopped before it returned a result for this call, so the call may not have run]" }));
+        assert_eq!(p.deviations, vec![Deviation { message: cut_id, block: Some(5), by: Side::Client, kind: DeviationKind::ServerCallDemotedToText }]);
+    }
+
+    /// Blocks only another API can read: a Gemini search, a Gemini block of a
+    /// type ri does not know, an image Gemini drew, and text Gemini cited.
+    /// Claude gets the search as text, nothing of the unknown block, the
+    /// image as a placeholder, because an assistant message cannot hold one,
+    /// and the cited text without its citations.
+    #[test]
+    fn answer_from_another_api_with_a_search_and_an_image() {
+        let gemini = |kind: BlockKind| attach_meta(ContentBlock::from(kind), json!({ "gemini-generate-content": { "model": "gemini-4-argon" } }));
+        let reply = assistant(vec![
+            gemini(BlockKind::ServerCall { name: "GOOGLE_SEARCH_WEB".into(), input: Some(json!({ "queries": ["rust"] })), output: Some(json!({ "search_suggestions": "<div/>" })), is_error: false }),
+            gemini(BlockKind::UnparsedBlock { original_json: json!({ "videoMetadata": {} }) }),
+            ContentBlock::blob("image/png", BlobHash::new("0000"), Some("chart.png".into()), 10),
+            attach_meta(ContentBlock::text("Here."), json!({ "citations": [{ "cited_text": "Rust", "url": "https://rust-lang.org" }] })),
+        ]);
+        let reply_id = reply.id.clone();
+        let p = projected("claude-opus-5-5", vec![user("chart rust?"), reply]);
+        let sent = p.body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0]["text"], "[server call: GOOGLE_SEARCH_WEB] {\"queries\":[\"rust\"]}\n[server result: GOOGLE_SEARCH_WEB] {\"search_suggestions\":\"<div/>\"}");
+        assert_eq!(sent[1]["type"], "text");
+        assert_eq!(sent[2], json!({ "type": "text", "text": "Here." }));
+        let kinds: Vec<&DeviationKind> = p.deviations.iter().map(|d| &d.kind).collect();
+        assert_eq!(kinds, vec![&DeviationKind::ServerCallDemotedToText, &DeviationKind::UnparsedBlockDropped, &DeviationKind::BlobReplacedWithPlaceholder]);
+        assert!(p.deviations.iter().all(|d| d.message == reply_id));
     }
 }

@@ -1,6 +1,7 @@
 pub mod sse;
 pub mod creds;
 pub mod anthropic;
+pub mod citations;
 pub mod gemini;
 pub mod media;
 pub mod json_difference;
