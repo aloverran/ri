@@ -28,7 +28,7 @@ Every message has:
 
 - **id**: globally unique identifier (`MessageId` newtype)
 - **role**: `system`, `user`, or `assistant` (per LLM API convention)
-- **content**: array of typed content blocks (text, thinking, image, tool_use, tool_result, error)
+- **content**: array of typed content blocks (text, thinking, tools, blob, tool_use, tool_result, error, server_call, unparsed_block), each with an optional `meta` for facets
 - **meta**: optional open object for application-defined metadata
 
 Messages are authored (by humans, tools, or code) or derived (produced by an LLM call). Both are the same type.
@@ -148,7 +148,7 @@ New messages are appended as `{"msg": ...}` lines. New contexts are appended as 
 ```
 Layer 0: Foundation (ri)
   - model: Message, Context (the data model)
-    - MessageId, ContextId, SessionId, Role, ContentBlock, Usage
+    - MessageId, ContextId, RefId, Ref, Role, ContentBlock, BlockKind, Usage, StopReason
   - store: Pool, Store, Session, SessionHeader (persistence)
   - provider: Model, ThinkingLevel, ModelCost
     - LlmProvider trait, RequestOptions, ApiError
@@ -192,11 +192,11 @@ ri/                          # Workspace root
 
 The foundation crate. Everything the rest of the system depends on:
 
-- `model` -- `Message`, `Context` (the core data model), `Role`, `ContentBlock`, `Usage`, `MessageId`, `ContextId`, `SessionId`
+- `model` -- `Message`, `Context`, `Ref` (the core data model), `Role`, `ContentBlock` and `BlockKind`, `Usage`, `StopReason`, `MessageId`, `ContextId`, `RefId`
 - `store` -- `Pool`, `Store`, `Session`, `SessionHeader` (persistence and filing)
 - `stream` -- `StreamEvent` (normalized incremental events from any provider)
-- `accumulator` -- `StreamAccumulator` (pure state machine: `StreamEvent` -> `ContentBlock` + `Usage`)
-- `provider` -- `Model`, `ModelCost`, `ThinkingLevel`, `LlmProvider` trait, `RequestOptions`, `ApiError`, `Tool` trait, `ToolSchema`, `ToolOutput`, `AuthMethod`
+- `accumulator` -- `StreamAccumulator` (pure state machine: `StreamEvent` -> `Reply`: blocks, usage, stop reason, deviations)
+- `provider` -- `Model`, `ModelCost`, `ThinkingLevel`, `LlmProvider` trait, `RequestOptions`, `ApiError`, `Deviation` and `DeviationKind`, `Tool` trait, `ToolSchema`, `ToolOutput`, `AuthMethod`
 
 Does NOT handle: LLM API calls, tool execution, agent loop logic.
 
@@ -204,9 +204,10 @@ Does NOT handle: LLM API calls, tool execution, agent loop logic.
 
 LLM provider implementations:
 
-- `anthropic` -- Anthropic Messages API (API key + OAuth auth, thinking config)
-- `gemini` -- Google Gemini (Cloud Code Assist CLI variant, Antigravity variant, API key variant)
+- `anthropic` -- Anthropic Messages API (API key + OAuth auth, thinking config, web search and fetch, paused-turn continuation)
+- `gemini` -- Google Gemini (Cloud Code Assist CLI variant, Antigravity variant, API key variant with search, code execution, and URL context)
 - `openai_codex` -- OpenAI Codex via ChatGPT Responses API (OAuth, encrypted reasoning)
+- `projection`, `citations`, `json_difference` -- the shared pieces of projecting a context onto a request, the shared citations facet, and the comparison behind each provider's rebuild check
 - `turn` -- `Turn`: call a provider and accumulate the streamed response. The fundamental "call the LLM once" building block.
 - `registry` -- Provider factories, model resolution, auth checking
 - `sse` -- Shared SSE parser used by all providers
@@ -280,7 +281,7 @@ Create two contexts with the same parent but different message lists. Explore di
 
 **Crash during write**: Each line is appended independently. Partial writes only affect the last line. On next load: skip malformed lines. All previous objects are intact.
 
-**LLM call failure**: If the call fails, an error content block is written to the assistant message. The context is still checkpointed so the session state is consistent.
+**LLM call failure**: If the call fails, an error content block is written to the assistant message. The context is still checkpointed so the session state is consistent. A reply that ends early without a failure, cut off at the token limit, refused, or left paused, carries the reason in `meta.stop_reason`.
 
 **Tool execution failure**: Tool errors produce `tool_result` content blocks with `is_error: true`. This is a normal message -- the LLM sees the error and reacts.
 

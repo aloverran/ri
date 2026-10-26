@@ -157,27 +157,20 @@ GET    /api/logs                  SSE stream of tracing log entries (global, not
 
 ### SSE event format
 
-Agent events:
+A session's stream sends one event type: `snapshot`. Each carries the session's whole state, so a client never applies deltas and never misses one. The server sends a snapshot on connect, after each change the agent loop announces, and again when a client falls behind the broadcast.
 
 ```
-event: text_start          data: {}
-event: text_delta          data: {"delta":"Hello"}
-event: text_end            data: {}
-event: thinking_start      data: {}
-event: thinking_delta      data: {"delta":"Let me think..."}
-event: thinking_end        data: {}
-event: tool_call_start     data: {"id":"tc_1","name":"bash"}
-event: tool_call_delta     data: {"id":"tc_1","delta":"{\"command\":\"ls\"}"}
-event: tool_call_end       data: {}
-event: tool_start          data: {"id":"tc_1","name":"bash"}
-event: tool_end            data: {"id":"tc_1","output":"...","is_error":false,"details":{...}}
-event: usage               data: {"input_tokens":1234,"output_tokens":567,...}
-event: message_complete    data: {full serialized Message}
-event: title_update        data: {"title":"Fix login crash"}
-event: agent_error         data: {"message":"Rate limited"}
-event: done                data: {}
-event: resync              data: {}  (sent when SSE client lags behind broadcast)
+event: snapshot            data: {"name":...,"cwd":...,"status":"running","messages":[...],"streaming":{...},"queued":[...],...}
 ```
+
+While a turn runs, `streaming` holds what the model has produced so far:
+
+- `text` and `thinking` -- the text and thinking deltas of the turn so far
+- `server_calls` -- each server call block the turn has finished, such as a web search, with long strings shortened. Server calls arrive whole and carry no deltas.
+
+The persisted messages are the source of truth. A finished reply's `meta` holds `model`, `usage`, `stop_reason`, and the `deviations` between the context and what the model read.
+
+The global stream at `/api/events` sends `session_done` when any session finishes a run.
 
 Log events:
 
@@ -232,10 +225,10 @@ Bind to `0.0.0.0` for tailnet access. Tailscale provides encrypted transport and
 
 ## Error handling
 
-- **LLM API errors**: Broadcast as `agent_error` SSE events. Written as error content blocks in the persisted assistant message.
-- **Tool errors**: Produce `tool_end` events with `is_error: true`. The LLM sees the error and reacts.
-- **SSE disconnection**: Client reconnects, GETs the session to sync state. Missed streaming events are acceptable -- persisted messages are the source of truth.
-- **Broadcast lag**: Receivers that fall behind get a `resync` event, prompting the client to GET and rebuild state.
+- **LLM API errors**: Written as error content blocks in the persisted assistant message. A reply that ends early without an error, cut off at the token limit, refused, or left paused, carries the reason in `meta.stop_reason`, and the transcript shows a note for it.
+- **Tool errors**: Produce tool results with `is_error: true`. The LLM sees the error and reacts.
+- **SSE disconnection**: The client reconnects and receives a fresh snapshot.
+- **Broadcast lag**: A receiver that falls behind receives the current snapshot.
 - **Server crash**: JSONL is append-only. On restart, all sessions recover from disk.
 - **Concurrent modification**: One agent loop per session. `POST /messages` returns 409 if already running.
 

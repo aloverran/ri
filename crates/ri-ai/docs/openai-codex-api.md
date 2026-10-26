@@ -205,34 +205,26 @@ ri converts conversation history into Responses API `input` items.
 
 ### User role
 
-- `ContentBlock::Text` -> `{"type":"input_text","text":...}`
-- `ContentBlock::Image` -> `{"type":"input_image","image_url":"data:<mime>;base64,..."}`
+- Text -> `{"type":"input_text","text":...}`
+- Blob -> `{"type":"input_image","image_url":"data:<mime>;base64,..."}`
 
 ### Assistant role
 
-- `ContentBlock::Thinking { sig }`:
-  - `sig` stores full encrypted reasoning item JSON.
-  - On replay, ri deserializes `sig` and appends item verbatim.
-- `ContentBlock::Text` -> synthetic `type:"message"` with `output_text` content.
-- `ContentBlock::ToolUse` -> `type:"function_call"`.
+Each assistant block is rebuilt into its item from its canonical fields and its `openai-responses` facet (see `block-facets.md`):
+
+- Thinking -> `type:"reasoning"` with the facet's `id` and `encrypted_content`, and the block's text split back into its `summary` parts by `summary_part_byte_lengths`. A block without `encrypted_content` goes as labeled text.
+- Text -> `type:"message"` with `output_text` content, the facet's `id`, and `status: "completed"`.
+- ToolUse -> `type:"function_call"` with the block id as `call_id`.
+- An unparsed block -> the item as OpenAI sent it.
+- Another API's server call -> labeled text.
 
 ### Tool results
 
-`ContentBlock::ToolResult` becomes `type:"function_call_output"` using `call_id`.
+A ToolResult becomes `type:"function_call_output"` using `call_id`.
 
 ## Tool Call ID Semantics
 
-Codex uses two IDs for function calls:
-- `call_id`
-- item `id`
-
-ri stores tool use IDs as compound:
-
-```
-<call_id>|<item_id>
-```
-
-This preserves both identifiers across turns.
+Codex uses two ids for a function call: `call_id`, which pairs the call with its output, and the item `id` (`fc_...`). ri uses `call_id` as the block's id and keeps the item `id` in the facet. Requests send calls without the item `id`, the form the live API has accepted.
 
 ## Streaming Response Format (SSE)
 
@@ -246,28 +238,27 @@ Error path:
 - `response.failed`
 
 Lifecycle:
-- `response.output_item.added`
-- `response.output_item.done`
+- `response.created` (the served model)
+- `response.output_item.added` (starts the live events)
+- `response.output_item.done` (the finished item, from which ri builds the block)
 
 Reasoning:
 - `response.reasoning_summary_text.delta`
 - `response.reasoning_summary_part.added`
-- `response.reasoning_summary_part.done`
 
 Text:
 - `response.output_text.delta`
 - `response.refusal.delta`
-- `response.content_part.added`
 
 Function arguments:
 - `response.function_call_arguments.delta`
-- `response.function_call_arguments.done`
 
 Terminal:
 - `response.done`
 - `response.completed`
+- `response.incomplete` (stop reason `max_output_tokens` or `content_filter`)
 
-Unknown event types are ignored (forward-compatible behavior).
+A set of known events that carry nothing ri reads is skipped silently. Any other event type is logged as a warning and skipped.
 
 ### Typical Item Sequence
 

@@ -244,7 +244,7 @@ Tool calls carry `thoughtSignature` on the `functionCall` part:
 }
 ```
 
-There is no separate `functionCall.id` -- ri generates synthetic IDs.
+There is no separate `functionCall.id` -- ri generates synthetic ids of the form `{name}_{responseId}_{n}`, marks them `id_generated_by_ri` in the block's Gemini facet, and leaves them out of later requests. A call that arrives with an id, as on the public API, goes back with it.
 
 ## Available Models
 

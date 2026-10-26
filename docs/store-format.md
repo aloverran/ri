@@ -95,14 +95,27 @@ The `content` array on a message contains typed content blocks. Each has a `type
 
 | Block type | Required fields | Description |
 |------------|----------------|-------------|
-| `text` | `text: string` | Plain text content |
-| `thinking` | `thinking: string` | LLM reasoning content. Optional `sig` for provider replay. |
-| `image` | `mediaType: string, data: string` | Base64-encoded image |
-| `tool_use` | `id: string, name: string, input: object` | Tool call request from the LLM |
-| `tool_result` | `toolUseId: string, content: ContentBlock[], is_error: bool` | Result of executing a tool. Optional `details` for UI rendering. |
-| `error` | `message: string` | Error content (API failures, stream errors) |
+| `text` | `text: string` | Plain text. May be empty when a facet holds the block's data. |
+| `thinking` | `thinking: string` | The model's reasoning, as the summary text the API sent. May be empty, as for redacted thinking. |
+| `tools` | `tools: ToolSchema[]` | A declaration of the client tools in force from this point. |
+| `blob` | `media_type: string, hash: string, size: number` | A file in the blob store, by content hash. Optional `name`. |
+| `tool_use` | `id: string, name: string, input: object` | A client tool call from the model. |
+| `tool_result` | `toolUseId: string, content: ContentBlock[], is_error: bool` | The result of a client tool call. Optional `details` for UI rendering. |
+| `error` | `message: string` | A note for the operator: an API failure, a cut-off reply, an unfinished call. Never model input. Optional `details`. |
+| `server_call` | `name: string, is_error: bool` | A call the API ran on its own side, such as a web search, or its result. Optional `input` (the call) and `output` (the result). A call and its result may be one block or two. |
+| `unparsed_block` | `original_json: object` | A block of a type ri does not know, kept whole as the API sent it. Only that API reads it back. |
 
-Content blocks may carry additional fields. Unknown block types are preserved via an `Unknown` catch-all variant.
+```json
+{"type":"server_call","name":"web_search","input":{"query":"rust 1.99"},"is_error":false}
+```
+
+### Block meta
+
+Any block may carry an optional `meta` object beside its fields. The store never reads it. Other crates attach typed facets to it under namespaced keys, the same way they use message meta. A provider, for example, keeps there the data its API needs back, such as a signature. A block without meta serializes exactly as it would without the field.
+
+```json
+{"type":"thinking","thinking":"Checking the cache...","meta":{"some-facet":{"field":"value"}}}
+```
 
 ## Metadata
 
@@ -295,6 +308,6 @@ All successfully parsed objects enter the pool. The file is otherwise unmodified
 ## Forward compatibility
 
 - Unknown fields on any line type are preserved (serde round-trip)
-- Unknown content block types are preserved via an `Unknown` catch-all variant
+- A message line holding a block of an unknown type, or a malformed block, fails to load. The loader logs a warning that names the message id, the index of the bad block, and the error, and skips the line. Resolving a context reports such a message as unreadable, not as missing. A provider stores a block of a type ri does not know as an `unparsed_block`, so a line ri wrote never fails this way.
 - New optional fields can be added without breaking older readers
 - New line types can be added -- older readers skip lines with unrecognized keys
