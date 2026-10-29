@@ -166,7 +166,7 @@ pub enum DeviationKind {
 
 /// Why a thinking block did not reach the model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum DropReason {
     /// Something before the block changed since it was produced.
     PrefixChanged,
