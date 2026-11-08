@@ -311,7 +311,7 @@ impl LlmProvider for GeminiProvider {
         let resolved = self.resolve_blobs(&opts, api_key.as_deref()).await;
         let mut deviations: Vec<Deviation> = Vec::new();
         let request = build_request(self.variant, &token, &project_id, &opts, &resolved, &mut deviations);
-        let bytes = sse::send(request, classify_error).await?;
+        let (_, bytes) = sse::send(request, classify_error).await?;
         let made_before_sending = futures::stream::iter(
             deviations.into_iter().map(|d| Ok(StreamEvent::Deviation(d))),
         );

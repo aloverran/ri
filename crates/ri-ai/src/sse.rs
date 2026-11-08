@@ -61,8 +61,8 @@ impl std::error::Error for HttpApiError {}
 
 // -- HTTP dispatch --
 
-/// Send a request and return its SSE byte stream, or turn a failure into an
-/// `ApiError`. Transport failures (no HTTP response, or a dropped connection)
+/// Send a request and return its response headers and SSE byte stream, or
+/// turn a failure into an `ApiError`. Transport failures (no HTTP response, or a dropped connection)
 /// are generic and handled here; an HTTP error response is handed to the
 /// provider's `classify` closure -- only the provider knows its own error shape.
 /// The standard `retry-after` header (a generic HTTP signal) is parsed and
@@ -70,7 +70,7 @@ impl std::error::Error for HttpApiError {}
 pub async fn send(
     builder: reqwest::RequestBuilder,
     classify: impl FnOnce(u16, &str, Option<u64>) -> ApiError,
-) -> Result<impl futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send, ApiError> {
+) -> Result<(reqwest::header::HeaderMap, impl futures::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send), ApiError> {
     let response = builder.send().await
         .map_err(classify_transport_error)?;
     let status = response.status().as_u16();
@@ -81,7 +81,7 @@ pub async fn send(
         return Err(classify(status, &body, retry_after));
     }
 
-    Ok(response.bytes_stream())
+    Ok((response.headers().clone(), response.bytes_stream()))
 }
 
 /// Classify a transport-level failure -- the request never produced an HTTP

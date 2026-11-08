@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -239,14 +240,26 @@ impl LlmProvider for AnthropicProvider {
         let (api_key, is_oauth) = self.ensure_valid_token().await
             .map_err(|e| ApiError::other(format!("{e:#}")))?;
         let auth = if is_oauth { Auth::Oauth } else { Auth::ApiKey };
+        let request_organization_id = look_up_organization_id(&api_key, auth).await;
 
         let resolved = resolve_blobs(&opts).await;
-        let projection = project(&opts, auth, caps, &resolved);
+        let projection = project(&opts, auth, caps, &resolved, request_organization_id.as_deref());
         let betas = assemble_betas(&opts.model.id, auth, caps, &projection).join(",");
         tracing::debug!(betas = %betas, "Anthropic request betas");
         let request = build_request(&api_key, auth, &betas, &projection.body);
-        let bytes = sse::send(request, classify_error).await?;
-        let state = AnthropicState::new(&opts.model.id, is_oauth, ri::declared_tools(&opts.messages), projection.wire);
+        let (headers, bytes) = sse::send(request, classify_error).await?;
+        let reply_organization_id = read_organization_id_header(&headers);
+        if reply_organization_id != request_organization_id {
+            tracing::warn!(
+                "Anthropic served the reply as organization [{}], but ri projected the request for organization [{}], \
+                 so the reply's encrypted blocks record the organization that served it",
+                reply_organization_id.as_deref().unwrap_or(""), request_organization_id.as_deref().unwrap_or("")
+            );
+        }
+        if let Some(id) = &reply_organization_id {
+            remember_organization_id(&api_key, id);
+        }
+        let state = AnthropicState::new(&opts.model.id, reply_organization_id, is_oauth, ri::declared_tools(&opts.messages), projection.wire);
         let made_before_sending = futures::stream::iter(
             projection.deviations.into_iter().map(|d| Ok(StreamEvent::Deviation(d))),
         );
@@ -685,23 +698,89 @@ fn build_request(api_key: &str, auth: Auth, betas: &str, body: &Value) -> reqwes
 
     let builder = reqwest::Client::new()
         .post(url)
-        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-version", ANTHROPIC_VERSION)
         .header("content-type", "application/json")
         .header("accept", "text/event-stream")
-        .header("anthropic-beta", betas);
+        .header("anthropic-beta", betas)
+        .body(body.to_string());
+    add_authentication_headers(builder, api_key, auth)
+}
 
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+fn add_authentication_headers(builder: reqwest::RequestBuilder, api_key: &str, auth: Auth) -> reqwest::RequestBuilder {
     match auth {
         Auth::Oauth => builder
             .header("authorization", format!("Bearer {api_key}"))
             .header("anthropic-dangerous-direct-browser-access", "true")
             .header("user-agent", CLAUDE_CODE_USER_AGENT)
-            .header("x-app", "cli")
-            .body(body.to_string()),
+            .header("x-app", "cli"),
         Auth::ApiKey => builder
             .header("x-api-key", api_key)
-            .header("user-agent", RI_USER_AGENT)
-            .body(body.to_string()),
+            .header("user-agent", RI_USER_AGENT),
     }
+}
+
+/// The organization each credential authenticates as, by credential. A
+/// credential belongs to one organization for its whole life, so an entry
+/// never goes stale, and a login to another organization is a new credential.
+static ORGANIZATION_ID_BY_CREDENTIAL: LazyLock<std::sync::Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+/// How long the organization lookup may take. A stalled lookup must not
+/// hold up the turn: past this, the request goes with its encrypted blocks
+/// as text.
+const ORGANIZATION_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The organization a credential authenticates as. Only that organization
+/// reads the encrypted fields of the blocks it produced, so projection needs
+/// it before the request goes out. Anthropic names the organization in the
+/// `anthropic-organization-id` header of every response: each reply records
+/// it, and a credential no reply has named yet lists one model to read it.
+/// `None` when there is no credential or the lookup fails or names none;
+/// projection then sends every block with encrypted fields as text, and the
+/// request still goes.
+async fn look_up_organization_id(api_key: &str, auth: Auth) -> Option<String> {
+    if api_key.is_empty() {
+        return None;
+    }
+    if let Some(id) = ORGANIZATION_ID_BY_CREDENTIAL.lock().unwrap_or_else(|e| e.into_inner()).get(api_key) {
+        return Some(id.clone());
+    }
+    let mut builder = reqwest::Client::new()
+        .get("https://api.anthropic.com/v1/models?limit=1")
+        .timeout(ORGANIZATION_LOOKUP_TIMEOUT)
+        .header("anthropic-version", ANTHROPIC_VERSION);
+    if auth == Auth::Oauth {
+        builder = builder.header("anthropic-beta", OAUTH_AUTH);
+    }
+    let id = match sse::send(add_authentication_headers(builder, api_key, auth), classify_error).await {
+        Ok((headers, _)) => read_organization_id_header(&headers),
+        Err(e) => {
+            tracing::warn!(
+                "ri could not ask Anthropic which organization the credential belongs to, \
+                 so this request sends every block with encrypted fields as text: {}",
+                e.display_chain()
+            );
+            return None;
+        }
+    };
+    let Some(id) = id else {
+        tracing::warn!(
+            "Anthropic named no organization for the credential, so ri sends every block with encrypted fields as text"
+        );
+        return None;
+    };
+    tracing::info!("The Anthropic credential authenticates as organization [{}]", id);
+    remember_organization_id(api_key, &id);
+    Some(id)
+}
+
+fn remember_organization_id(api_key: &str, id: &str) {
+    ORGANIZATION_ID_BY_CREDENTIAL.lock().unwrap_or_else(|e| e.into_inner()).insert(api_key.to_string(), id.to_string());
+}
+
+fn read_organization_id_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers.get("anthropic-organization-id").and_then(|v| v.to_str().ok()).map(String::from)
 }
 
 /// Which credential a request authenticates with. The OAuth path impersonates
@@ -856,13 +935,20 @@ struct WireMessage {
 /// instead, and every displaced declaration is reported. The tools the API
 /// runs on its own side follow the client tools in the array on every
 /// request.
-fn project(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &media::ResolvedMap) -> Projection {
+fn project(
+    opts: &RequestOptions,
+    auth: Auth,
+    caps: Capabilities,
+    resolved: &media::ResolvedMap,
+    request_organization_id: Option<&str>,
+) -> Projection {
     let oauth = auth == Auth::Oauth;
     let (leading, rest) = projection::split_leading_system(&opts.messages);
     // Only emit structured tool protocol for complete call+result pairs.
     // Orphaned tool blocks from cross-provider contexts are downgraded to text.
     let complete = ri::complete_tool_pairs(&opts.messages);
-    let moved_calls = find_moved_server_calls(rest, &complete);
+    let unreadable_calls = find_unreadable_server_calls(rest, request_organization_id);
+    let moved_calls = find_moved_server_calls(rest, &complete, &unreadable_calls);
     let mut deviations: Vec<Deviation> = Vec::new();
 
     let native = native_system_positions(rest, caps.mid_conversation_system);
@@ -895,7 +981,7 @@ fn project(opts: &RequestOptions, auth: Auth, caps: Capabilities, resolved: &med
             push_moved_server_calls(calls, rest, &mut messages, &mut wire, &mut deviations);
         }
         if msg.role != Role::System {
-            let (value, blocks) = convert_message(msg, i, &complete, &moved_calls, resolved, &opts.model.id, &mut deviations);
+            let (value, blocks) = convert_message(msg, i, &complete, &moved_calls, &unreadable_calls, request_organization_id, resolved, &opts.model.id, &mut deviations);
             messages.push(value);
             wire.push(WireMessage { source: msg.id.clone(), blocks });
             continue;
@@ -1219,6 +1305,8 @@ fn convert_message(
     message_index: usize,
     complete: &HashSet<&str>,
     moved_calls: &MovedServerCalls,
+    unreadable_calls: &HashMap<String, Option<String>>,
+    request_organization_id: Option<&str>,
     resolved: &media::ResolvedMap,
     target_model: &str,
     deviations: &mut Vec<Deviation>,
@@ -1244,6 +1332,9 @@ fn convert_message(
     for (block_index, block) in msg.content.iter().enumerate() {
         let facet = facets[block_index].as_ref();
         let is_assistant = wire_role == Role::Assistant;
+        let unreadable_call = facet
+            .and_then(|f| f.id.as_deref().or(f.tool_use_id.as_deref()))
+            .and_then(|id| unreadable_calls.get(id));
         let value = match &block.kind {
             // An error block is a note for the operator, never model input.
             BlockKind::Error { .. } => None,
@@ -1277,6 +1368,17 @@ fn convert_message(
             BlockKind::Text { text } if is_assistant => {
                 if text.is_empty() {
                     None
+                } else if let Err(block_organization_id) = check_encrypted_fields_are_readable(block, facet, request_organization_id) {
+                    deviations.push(Deviation {
+                        message: msg.id.clone(),
+                        block: Some(block_index),
+                        by: Side::Client,
+                        kind: DeviationKind::CitationsDroppedForOrganizationMismatch {
+                            block_organization_id,
+                            request_organization_id: request_organization_id.map(String::from),
+                        },
+                    });
+                    Some(json!({ "type": "text", "text": text }))
                 } else {
                     // The API requires each citation's encrypted index, which
                     // only an Anthropic facet holds. Citations another API
@@ -1293,6 +1395,18 @@ fn convert_message(
             BlockKind::Blob { .. } if is_assistant => {
                 deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::BlobReplacedWithPlaceholder });
                 Some(json!({ "type": "text", "text": block.as_text_or_placeholder() }))
+            }
+            BlockKind::ServerCall { name, input, output, is_error } if unreadable_call.is_some() => {
+                deviations.push(Deviation {
+                    message: msg.id.clone(),
+                    block: Some(block_index),
+                    by: Side::Client,
+                    kind: DeviationKind::ServerCallDemotedToTextForOrganizationMismatch {
+                        block_organization_id: unreadable_call.cloned().flatten(),
+                        request_organization_id: request_organization_id.map(String::from),
+                    },
+                });
+                Some(json!({ "type": "text", "text": projection::server_call_as_text(name, input.as_ref(), output.as_ref(), *is_error) }))
             }
             BlockKind::ServerCall { .. } if moved_calls.positions.contains(&(message_index, block_index)) => {
                 deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ServerCallMovedToLaterReply });
@@ -1317,7 +1431,10 @@ fn convert_message(
                 let call = projection::server_call_as_text(name, input.as_ref(), None, false);
                 Some(json!({ "type": "text", "text": format!("{call}\n[no result: Anthropic stopped before it returned a result for this call, so the call may not have run]") }))
             }
-            BlockKind::UnparsedBlock { .. } if is_assistant && facet.is_some() => {
+            // An unparsed block goes only to the organization that produced it.
+            BlockKind::UnparsedBlock { .. }
+                if is_assistant && facet.is_some() && check_encrypted_fields_are_readable(block, facet, request_organization_id).is_ok() =>
+            {
                 build_wire_block_for_request(block, facet, None, msg, block_index, deviations)
             }
             _ => convert_content(block, facet, resolved, msg, block_index, deviations),
@@ -1356,7 +1473,30 @@ struct MovedServerCalls {
     ids_with_result_in_later_reply: HashSet<String>,
 }
 
-fn find_moved_server_calls(messages: &[Message], complete: &HashSet<&str>) -> MovedServerCalls {
+/// The Anthropic server calls whose result holds encrypted fields the
+/// request's organization cannot read, by call id, each with the
+/// organization its result records. Such a call and its result go as text
+/// wherever they stand, since the API refuses the result and a call without
+/// it.
+fn find_unreadable_server_calls(messages: &[Message], request_organization_id: Option<&str>) -> HashMap<String, Option<String>> {
+    let mut unreadable = HashMap::new();
+    for msg in messages {
+        for (block_index, block) in msg.content.iter().enumerate() {
+            let Some(ServerCallPart::Result(id)) = find_server_call_part(block) else { continue };
+            let facet = projection::read_facet::<AnthropicBlockFacet>(block, &msg.id, block_index);
+            if let Err(block_organization_id) = check_encrypted_fields_are_readable(block, facet.as_ref(), request_organization_id) {
+                unreadable.insert(id, block_organization_id);
+            }
+        }
+    }
+    unreadable
+}
+
+fn find_moved_server_calls(
+    messages: &[Message],
+    complete: &HashSet<&str>,
+    unreadable_calls: &HashMap<String, Option<String>>,
+) -> MovedServerCalls {
     let mut first_result_message: HashMap<String, usize> = HashMap::new();
     for (j, msg) in messages.iter().enumerate().filter(|(_, m)| projection::wire_role(m) == Role::Assistant) {
         for block in &msg.content {
@@ -1372,6 +1512,9 @@ fn find_moved_server_calls(messages: &[Message], complete: &HashSet<&str>) -> Mo
             && messages[i + 1..].iter().all(|m| projection::wire_role(m) != Role::Assistant);
         for (b, block) in msg.content.iter().enumerate() {
             let Some(ServerCallPart::Call(id)) = find_server_call_part(block) else { continue };
+            if unreadable_calls.contains_key(&id) {
+                continue;
+            }
             match first_result_message.get(&id) {
                 Some(&j) if j > i => {
                     moved_calls.positions.insert((i, b));
@@ -1489,6 +1632,30 @@ fn check_thinking_is_readable(role: Role, target_model: &str, facet: Option<&Ant
     Ok(())
 }
 
+/// Whether the encrypted fields of a block can go to a request that
+/// authenticates as `request_organization_id`, and the organization the
+/// block records when they cannot. Only the organization that produced an
+/// encrypted field reads it back, so the block's facet must record that
+/// organization and it must be the request's. An unparsed block may hold
+/// encrypted fields, because ri cannot see what it holds. Any other block
+/// without encrypted fields goes anywhere.
+fn check_encrypted_fields_are_readable(
+    block: &ContentBlock,
+    facet: Option<&AnthropicBlockFacet>,
+    request_organization_id: Option<&str>,
+) -> Result<(), Option<String>> {
+    let may_hold_encrypted_fields = |f: &&AnthropicBlockFacet| {
+        !f.encrypted_fields_by_pointer.is_empty() || matches!(block.kind, BlockKind::UnparsedBlock { .. })
+    };
+    let Some(facet) = facet.filter(may_hold_encrypted_fields) else {
+        return Ok(());
+    };
+    match (facet.organization_id.as_deref(), request_organization_id) {
+        (Some(block), Some(request)) if block == request => Ok(()),
+        _ => Err(facet.organization_id.clone()),
+    }
+}
+
 /// The block as the Anthropic content block it was. A block whose facet
 /// records a rebuild difference is reported, because the form sent is ri's
 /// rebuild and not what the API sent.
@@ -1590,6 +1757,11 @@ fn convert_content(
 struct AnthropicBlockFacet {
     /// The model that served the reply, as `message_start` names it.
     model: String,
+    /// The organization that served the reply, as the response's
+    /// `anthropic-organization-id` header names it. Only that organization
+    /// reads the block's encrypted fields back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    organization_id: Option<String>,
     /// The `signature` of a `thinking` block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signature: Option<String>,
@@ -1620,9 +1792,10 @@ impl Facet for AnthropicBlockFacet {
 }
 
 impl AnthropicBlockFacet {
-    fn new(model: &str) -> Self {
+    fn new(model: &str, organization_id: Option<&str>) -> Self {
         Self {
             model: model.to_string(),
+            organization_id: organization_id.map(String::from),
             signature: None,
             redacted_thinking_data: None,
             id: None,
@@ -1637,9 +1810,9 @@ impl AnthropicBlockFacet {
 /// facet, and the citations of a text block. A `server_tool_use` block and
 /// each `*_tool_result` block become a server call; a block of a type ri does
 /// not read is kept whole as an unparsed block.
-fn parse_wire_block(wire_block: &Value, served_model: &str) -> (BlockKind, Option<AnthropicBlockFacet>, Option<Citations>) {
+fn parse_wire_block(wire_block: &Value, served_model: &str, organization_id: Option<&str>) -> (BlockKind, Option<AnthropicBlockFacet>, Option<Citations>) {
     let field = |name: &str| wire_block[name].as_str().unwrap_or("").to_string();
-    let mut facet = AnthropicBlockFacet::new(served_model);
+    let mut facet = AnthropicBlockFacet::new(served_model, organization_id);
     match wire_block["type"].as_str().unwrap_or("") {
         "text" => {
             let citations = parse_citations(wire_block, &mut facet);
@@ -1936,7 +2109,7 @@ async fn send_continuation(first_request: &FirstRequest, body: &Value) -> Result
     loop {
         let request = build_request(&first_request.api_key, first_request.auth, &first_request.betas, body);
         match sse::send(request, classify_error).await {
-            Ok(bytes) => return Ok(Box::pin(bytes)),
+            Ok((_, bytes)) => return Ok(Box::pin(bytes)),
             Err(ApiError::Retryable { retry_after_ms, source }) if retries < MAX_CONTINUATION_SEND_RETRIES => {
                 retries += 1;
                 let delay = Duration::from_millis(retry_after_ms.max(2_000 * retries).min(60_000));
@@ -1960,6 +2133,9 @@ struct AnthropicState {
     /// The model serving the reply: the requested model until
     /// `message_start` names the one that serves it.
     served_model: String,
+    /// The organization serving the reply, as the first response's
+    /// `anthropic-organization-id` header names it.
+    organization_id: Option<String>,
     /// The usage of the latest request.
     usage: Usage,
     raw_usage: serde_json::Map<String, Value>,
@@ -1990,11 +2166,12 @@ struct PartialWireBlock {
 }
 
 impl AnthropicState {
-    fn new(requested_model: &str, is_oauth: bool, declared_tools: Vec<ToolSchema>, wire: Vec<WireMessage>) -> Self {
+    fn new(requested_model: &str, organization_id: Option<String>, is_oauth: bool, declared_tools: Vec<ToolSchema>, wire: Vec<WireMessage>) -> Self {
         Self {
             partial_wire_blocks: HashMap::new(),
             finished_wire_blocks: Vec::new(),
             served_model: requested_model.to_string(),
+            organization_id,
             usage: Usage::default(),
             raw_usage: serde_json::Map::new(),
             earlier_output_tokens: 0,
@@ -2074,7 +2251,7 @@ impl AnthropicState {
         }
         self.normalize_wire_block(&mut wire_block);
         let wire_type = wire_block["type"].as_str().unwrap_or("").to_string();
-        let (kind, mut facet, citations) = parse_wire_block(&wire_block, &self.served_model);
+        let (kind, mut facet, citations) = parse_wire_block(&wire_block, &self.served_model, self.organization_id.as_deref());
         if matches!(kind, BlockKind::UnparsedBlock { .. }) {
             tracing::warn!(
                 "Anthropic sent a content block of unknown type [{}], which ri keeps whole, and only Anthropic reads it back",
@@ -2094,7 +2271,7 @@ impl AnthropicState {
                  Each line compares what Anthropic sent (expected) with ri's form (found):\n{}",
                 wire_type, difference
             );
-            facet.get_or_insert_with(|| AnthropicBlockFacet::new(&self.served_model)).rebuild_difference = Some(difference);
+            facet.get_or_insert_with(|| AnthropicBlockFacet::new(&self.served_model, self.organization_id.as_deref())).rebuild_difference = Some(difference);
         }
         let mut block = ContentBlock::from(kind);
         if let Some(facet) = facet {
@@ -2440,6 +2617,8 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    const ORGANIZATION_ID: &str = "8a77cc76-674b-42cb-8221-e8099561404b";
+
     fn user(text: &str) -> Message {
         Message::new(Role::User, vec![ContentBlock::text(text)], None)
     }
@@ -2463,7 +2642,7 @@ mod tests {
     fn signed(model: &str) -> ContentBlock {
         let mut block = ContentBlock::thinking("hm");
         block
-            .set_facet(&AnthropicBlockFacet { signature: Some("c2ln".into()), ..AnthropicBlockFacet::new(model) })
+            .set_facet(&AnthropicBlockFacet { signature: Some("c2ln".into()), ..AnthropicBlockFacet::new(model, Some(ORGANIZATION_ID)) })
             .unwrap();
         block
     }
@@ -2498,7 +2677,7 @@ mod tests {
     fn projected(model_id: &str, messages: Vec<Message>) -> Projection {
         let opts = options(model_id, messages);
         let caps = capabilities(model_id).unwrap();
-        project(&opts, Auth::ApiKey, caps, &media::ResolvedMap::new())
+        project(&opts, Auth::ApiKey, caps, &media::ResolvedMap::new(), Some(ORGANIZATION_ID))
     }
 
     /// A session that starts with a prompt and tools, runs one tool round,
@@ -2609,7 +2788,7 @@ mod tests {
     fn transformation_paths_map_back_to_context_blocks() {
         let m = assistant(vec![ContentBlock::error("x"), signed("claude-opus-5-5")]);
         let id = m.id.clone();
-        let state = AnthropicState::new("claude-opus-5-5", false, vec![], vec![
+        let state = AnthropicState::new("claude-opus-5-5", Some(ORGANIZATION_ID.into()), false, vec![], vec![
             WireMessage { source: MessageId::new("u"), blocks: vec![0] },
             WireMessage { source: id.clone(), blocks: vec![1] },
         ]);
@@ -2705,7 +2884,7 @@ data: {"type":"message_stop"}
         let mut parser = sse::SseParser::new();
         let mut events = parser.feed(sse.as_bytes());
         events.extend(parser.flush());
-        let mut state = AnthropicState::new(requested_model, true, declared_tools, Vec::new());
+        let mut state = AnthropicState::new(requested_model, Some(ORGANIZATION_ID.into()), true, declared_tools, Vec::new());
         let mut accumulator = ri::StreamAccumulator::new();
         for event in &events {
             for e in state.interpret(event) {
@@ -2987,7 +3166,7 @@ data: {"type":"message_stop"}
     fn search_answer_with_a_paused_fetch() {
         let user_message = user("is rust fast?");
         let first_body = json!({ "model": "claude-opus-5-5", "messages": [{ "role": "user", "content": [{ "type": "text", "text": "is rust fast?" }] }] });
-        let mut state = AnthropicState::new("claude-opus-5-5", true, vec![], vec![WireMessage { source: user_message.id.clone(), blocks: vec![0] }]);
+        let mut state = AnthropicState::new("claude-opus-5-5", Some(ORGANIZATION_ID.into()), true, vec![], vec![WireMessage { source: user_message.id.clone(), blocks: vec![0] }]);
         let mut accumulator = ri::StreamAccumulator::new();
         let mut feed = |state: &mut AnthropicState, sse: &str| {
             let mut parser = sse::SseParser::new();
@@ -3091,11 +3270,11 @@ data: {"type":"message_stop"}
     fn fetch_called_beside_a_client_tool() {
         let fetch_call = attach_anthropic_facet(
             ContentBlock::from(BlockKind::ServerCall { name: "web_fetch".into(), input: Some(json!({ "url": "https://releases.rs/" })), output: None, is_error: false }),
-            AnthropicBlockFacet { id: Some("srvtoolu_1".into()), ..AnthropicBlockFacet::new("claude-opus-5-5") },
+            AnthropicBlockFacet { id: Some("srvtoolu_1".into()), ..AnthropicBlockFacet::new("claude-opus-5-5", Some(ORGANIZATION_ID)) },
         );
         let fetch_result = attach_anthropic_facet(
             ContentBlock::from(BlockKind::ServerCall { name: "web_fetch".into(), input: None, output: Some(json!({ "type": "web_fetch_result", "url": "https://releases.rs/" })), is_error: false }),
-            AnthropicBlockFacet { tool_use_id: Some("srvtoolu_1".into()), ..AnthropicBlockFacet::new("claude-opus-5-5") },
+            AnthropicBlockFacet { tool_use_id: Some("srvtoolu_1".into()), ..AnthropicBlockFacet::new("claude-opus-5-5", Some(ORGANIZATION_ID)) },
         );
         let question = user("fetch releases.rs and read /etc/hostname");
         let paired_reply = assistant(vec![fetch_call, ContentBlock::tool_use("toolu_1", "read", json!({ "path": "/etc/hostname" }))]);

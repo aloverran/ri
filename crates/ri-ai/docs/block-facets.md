@@ -11,6 +11,7 @@ Every facet is read as a typed struct through `HasMeta::facet`. A facet that fai
 | Field | Holds |
 |-------|-------|
 | `model` | The model that served the reply, as `message_start` names it. |
+| `organization_id` | The organization that served the reply, as the response's `anthropic-organization-id` header names it. |
 | `signature` | The `signature` of a `thinking` block. |
 | `redacted_thinking_data` | The `data` of a `redacted_thinking` block. A thinking block that holds it goes back as `redacted_thinking`. |
 | `id` | The `id` of a `server_tool_use` block. |
@@ -69,6 +70,7 @@ A provider sends a block in its API's own form only when the facet proves the ta
 **Anthropic.**
 - Thinking goes natively in a message that goes as an assistant message, when its facet holds a non-empty signature or redacted data from a model the target reads (`reads_thinking_from`). Otherwise it goes as `[thinking: ...]` text, or is dropped when empty.
 - A server call goes natively when its call and result are both in the message. The API refuses a call without its result, with one exception: a reply that calls a client tool beside a server tool stops for the client call, and the API runs the server call at the start of the next reply. Such a call goes as its own assistant message right before the reply that holds its result, or at the end of the request while no reply holds it, so the API runs it now (`ServerCallMovedToLaterReply`). A call left without a result after a later assistant message goes as text with a note that it may not have run.
+- Encrypted fields go back only to the organization that produced them. The request's organization is the `anthropic-organization-id` header Anthropic last sent for its credential, or of a `GET /v1/models` for a credential no reply has named yet. A server call whose result records another organization, or none, goes as text with its result (`ServerCallDemotedToTextForOrganizationMismatch`), and a text block with such citations goes without them (`CitationsDroppedForOrganizationMismatch`). An unparsed block goes only to its own organization. When the lookup fails, every block with encrypted fields goes as text.
 - Another API's server call goes as text (`ServerCallDemotedToText`). Another API's unparsed block is left out (`UnparsedBlockDropped`). A blob in an assistant message goes as a placeholder, because the API refuses an image there.
 
 **Gemini.**

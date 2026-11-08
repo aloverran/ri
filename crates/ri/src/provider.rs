@@ -160,6 +160,16 @@ pub enum DeviationKind {
     /// A block of a type its provider does not read was left out, because
     /// only the API that sent it can take it back.
     UnparsedBlockDropped,
+    /// A server call and its result were sent as labeled text, because the
+    /// result's encrypted fields are readable only by the organization that
+    /// ran the call, and the request authenticates as another.
+    /// `block_organization_id` is `None` when the block does not record one.
+    ServerCallDemotedToTextForOrganizationMismatch { block_organization_id: Option<String>, request_organization_id: Option<String> },
+    /// A text block was sent without its citations, because their encrypted
+    /// indexes are readable only by the organization that wrote them, and
+    /// the request authenticates as another. `block_organization_id` is
+    /// `None` when the block does not record one.
+    CitationsDroppedForOrganizationMismatch { block_organization_id: Option<String>, request_organization_id: Option<String> },
     /// The API served the request with a different model than requested.
     ModelSubstituted { served: String },
 }
