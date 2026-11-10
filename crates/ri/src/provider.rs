@@ -131,6 +131,11 @@ pub enum DeviationKind {
     /// The thinking text was sent as a text block, without the facet data
     /// that would let the model read it as thinking.
     ThinkingDemotedToText,
+    /// The thinking text was sent as a text block, because its producer
+    /// binds its thinking to the organization that produced it, and the
+    /// request authenticates as another. `block_organization_id` is `None`
+    /// when the block does not record one.
+    ThinkingDemotedToTextForOrganizationMismatch { block_organization_id: Option<String>, request_organization_id: Option<String> },
     /// The thinking block did not reach the model.
     ThinkingDropped { reason: DropReason },
     /// The block failed the API's prefix check, but the API let the model
@@ -182,6 +187,9 @@ pub enum DropReason {
     PrefixChanged,
     /// The target model does not read blocks from the block's producer.
     ProducerNotRead,
+    /// The block's producer binds its thinking to the organization that
+    /// produced it, and the request authenticates as another.
+    OrganizationMismatch,
     /// The block has no text and no token this provider can replay.
     TokenAbsent,
     /// A reason this version does not know; the API's own word is kept.

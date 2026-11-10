@@ -397,6 +397,19 @@ fn catalog() -> Vec<(Model, Capabilities)> {
             },
             Capabilities { thinking: ThinkingMode::AdaptiveNoOff, mid_conversation_system: true, mid_conversation_tools: true },
         ),
+        // Fable 5.2 costs a fifth less than Fable 5.1 and keeps the same cache
+        // read multiplier. Only Fable 5.2 and Mythos 5.2 read its thinking,
+        // and only in the organization that produced it. Anthropic serves it
+        // over OAuth only to a Claude Code build of 2.1.290 or newer (verified
+        // live 2026-11-10).
+        (
+            Model {
+                id: "claude-fable-5-2".into(), name: "Claude Fable 5.2".into(),
+                reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
+                cost: ModelCost { input: 8.0, output: 40.0, cache_read: 0.2, cache_write: 10.0 },
+            },
+            Capabilities { thinking: ThinkingMode::AdaptiveNoOff, mid_conversation_system: true, mid_conversation_tools: true },
+        ),
     ]
 }
 
@@ -428,22 +441,25 @@ fn capabilities(model_id: &str) -> Option<Capabilities> {
 
 /// Whether `reader` can use a thinking block that `producer` signed. Anthropic
 /// binds a signature to its producer and lets a fixed set of other models read
-/// it: Fable 5.1 and Mythos 5.1 read every Claude model's blocks; Opus 5.5
-/// reads Opus 5 and the earlier Opus, Sonnet, and Haiku models but no Fable or
-/// Mythos; no other model reads Opus 5.5, Fable 5.1, or Mythos 5.1. Every
-/// other pair is unstated in the docs, so it is sent and the API decides. A
-/// block the API cannot read is dropped without an error and reported.
+/// it: a Fable or Mythos model of 5.1 or later reads every Claude model's
+/// blocks except those of a later Fable or Mythos, and its own blocks are read
+/// only by Fable and Mythos models of its version or later; Opus 5.5 reads
+/// Opus 5 and the earlier Opus, Sonnet, and Haiku models but no Fable or
+/// Mythos; no other model reads Opus 5.5. Every other pair is unstated in the
+/// docs, so it is sent and the API decides. A block the API cannot read is
+/// dropped without an error and reported. Every Fable 5.2 row was verified
+/// live against Fable 5.1, Opus 5.5, Opus 5, and Fable 5 on 2026-11-10.
 fn reads_thinking_from(reader: &str, producer: &str) -> bool {
     let reader = ClaudeModel::parse(reader);
     let producer = ClaudeModel::parse(producer);
     let (Some(reader), Some(producer)) = (reader, producer) else {
         return false;
     };
-    if reader.reads_every_claude_model() {
-        return true;
-    }
-    if producer.is_unreadable_by_earlier_models() {
-        return false;
+    match (reader.is_fable_or_mythos_5_1_or_later(), producer.is_fable_or_mythos_5_1_or_later()) {
+        (true, true) => return (reader.major, reader.minor) >= (producer.major, producer.minor),
+        (true, false) => return true,
+        (false, true) => return false,
+        (false, false) => {}
     }
     if producer == ClaudeModel::OPUS_5_5 {
         return reader == ClaudeModel::OPUS_5_5;
@@ -483,17 +499,24 @@ impl ClaudeModel {
         Some(ClaudeModel { family, major, minor })
     }
 
-    /// Fable 5.1 and Mythos 5.1 read every Claude model's blocks. This and
-    /// the predicate below are two separate rows of the documented table
-    /// that happen to name the same models today; each holds its own row.
-    fn reads_every_claude_model(&self) -> bool {
+    /// Whether the model is a Fable or Mythos model of 5.1 or later. Such a
+    /// model reads every Claude model's blocks except those of a later Fable
+    /// or Mythos, and its own blocks are read only by Fable and Mythos models
+    /// of its version or later.
+    fn is_fable_or_mythos_5_1_or_later(&self) -> bool {
         matches!(self.family, "fable" | "mythos") && (self.major, self.minor) >= (5, 1)
     }
 
-    /// A Fable 5.1 or Mythos 5.1 block is read by those two models and by
-    /// no earlier one.
-    fn is_unreadable_by_earlier_models(&self) -> bool {
-        matches!(self.family, "fable" | "mythos") && (self.major, self.minor) >= (5, 1)
+    /// Whether the model's thinking blocks are read only in the organization
+    /// that produced them. Anthropic documents this for Fable 5.2, Mythos
+    /// 5.2, Sonnet 5.5, and Haiku 5.5. Any other model's blocks go natively,
+    /// so the API reports a model missing from this list the first time its
+    /// blocks cross accounts.
+    fn binds_thinking_to_organization(&self) -> bool {
+        matches!(
+            (self.family, self.major, self.minor),
+            ("fable", 5, 2) | ("mythos", 5, 2) | ("sonnet", 5, 5) | ("haiku", 5, 5)
+        )
     }
 }
 
@@ -798,9 +821,12 @@ enum Auth {
 /// version-gates new models on the version number in this string: a request for
 /// `claude-opus-5-5` with a User-Agent version of 2.1.257 is refused with a 400
 /// `claude_code_version_too_old` naming 2.1.280 as the floor (verified live
-/// 2026-09-23). Pin a real Claude Code release. The beta envelope in
-/// `assemble_betas` comes from the same release, so bump the two together.
-const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.280 (external, cli)";
+/// 2026-09-23), and `claude-fable-5-2` names 2.1.290 (verified live
+/// 2026-11-10). Pin a real Claude Code release. The beta envelope in
+/// `assemble_betas` was read from 2.1.280; under this 2.1.311 string it was
+/// accepted by Fable 5.2, Fable 5.1, Opus 5.5, Opus 5, and Fable 5 (verified
+/// live 2026-11-10).
+const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.311 (external, cli)";
 
 /// User-Agent for direct api-key requests; ri has no reason to hide here.
 const RI_USER_AGENT: &str = concat!("ri/", env!("CARGO_PKG_VERSION"));
@@ -1349,19 +1375,31 @@ fn convert_message(
                 deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ToolResultDemotedToText });
                 block.tool_as_text().map(|t| json!({ "type": "text", "text": t }))
             }
-            BlockKind::Thinking { thinking } => match check_thinking_is_readable(wire_role, target_model, facet) {
-                Ok(()) => build_wire_block_for_request(block, facet, None, msg, block_index, deviations),
-                Err(reason) => match projection::thinking_as_text(thinking) {
-                    Some(t) => {
-                        deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ThinkingDemotedToText });
-                        Some(json!({ "type": "text", "text": t }))
-                    }
-                    None => {
-                        deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason } });
-                        None
-                    }
-                },
-            },
+            BlockKind::Thinking { thinking } => {
+                let unreadable = match check_thinking_is_readable_by_target_model(wire_role, target_model, facet) {
+                    Err(reason) => Some((DeviationKind::ThinkingDemotedToText, reason)),
+                    Ok(()) => check_thinking_is_readable_by_request_organization(facet, request_organization_id).err().map(|block_organization_id| {
+                        let demoted = DeviationKind::ThinkingDemotedToTextForOrganizationMismatch {
+                            block_organization_id,
+                            request_organization_id: request_organization_id.map(String::from),
+                        };
+                        (demoted, DropReason::OrganizationMismatch)
+                    }),
+                };
+                match unreadable {
+                    None => build_wire_block_for_request(block, facet, None, msg, block_index, deviations),
+                    Some((demoted, reason)) => match projection::thinking_as_text(thinking) {
+                        Some(t) => {
+                            deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: demoted });
+                            Some(json!({ "type": "text", "text": t }))
+                        }
+                        None => {
+                            deviations.push(Deviation { message: msg.id.clone(), block: Some(block_index), by: Side::Client, kind: DeviationKind::ThinkingDropped { reason } });
+                            None
+                        }
+                    },
+                }
+            }
             // Inside an assistant message the API accepts text that is only
             // whitespace, and a cited answer arrives split into such blocks,
             // so only empty text is left out there.
@@ -1602,12 +1640,13 @@ fn paired_server_calls<'a>(msg: &Message, facets: &'a [Option<AnthropicBlockFace
     calls.intersection(&results).copied().collect()
 }
 
-/// Whether a thinking block can go to the target model as the Anthropic
-/// block it was, and the reason when it cannot. It can when its message goes
+/// Whether the target model can read a thinking block as the Anthropic block
+/// it was, and the reason when it cannot. It can when its message goes
 /// to the API as an assistant message and its Anthropic facet holds a
 /// non-empty signature or redacted data from a Claude model the target
 /// reads. A block from another provider, a block without a facet, and any
-/// thinking in a message that goes as a user message go as text.
+/// thinking in a message that goes as a user message go as text. The
+/// request's organization is checked apart from this.
 ///
 /// A Claude block the target cannot read goes as its summary text rather
 /// than as the native block the API would drop, so the model still sees the
@@ -1618,7 +1657,7 @@ fn paired_server_calls<'a>(msg: &Message, facets: &'a [Option<AnthropicBlockFace
 /// that carries the message (verified live 2026-09-23). The cost of text is
 /// that a session that swaps models and swaps back loses the thinking
 /// produced in between.
-fn check_thinking_is_readable(role: Role, target_model: &str, facet: Option<&AnthropicBlockFacet>) -> Result<(), DropReason> {
+fn check_thinking_is_readable_by_target_model(role: Role, target_model: &str, facet: Option<&AnthropicBlockFacet>) -> Result<(), DropReason> {
     if role != Role::Assistant {
         return Err(DropReason::TokenAbsent);
     }
@@ -1630,6 +1669,17 @@ fn check_thinking_is_readable(role: Role, target_model: &str, facet: Option<&Ant
         return Err(DropReason::ProducerNotRead);
     }
     Ok(())
+}
+
+/// Whether a thinking block's producer lets the request's organization read
+/// it, and the organization the block records when it does not. A producer
+/// that binds its thinking to an organization is read only there; the API
+/// drops such a block from any other account.
+fn check_thinking_is_readable_by_request_organization(facet: Option<&AnthropicBlockFacet>, request_organization_id: Option<&str>) -> Result<(), Option<String>> {
+    let Some(facet) = facet.filter(|f| ClaudeModel::parse(&f.model).is_some_and(|m| m.binds_thinking_to_organization())) else {
+        return Ok(());
+    };
+    check_block_organization_matches_request(facet, request_organization_id)
 }
 
 /// Whether the encrypted fields of a block can go to a request that
@@ -1650,6 +1700,13 @@ fn check_encrypted_fields_are_readable(
     let Some(facet) = facet.filter(may_hold_encrypted_fields) else {
         return Ok(());
     };
+    check_block_organization_matches_request(facet, request_organization_id)
+}
+
+/// Whether the block's facet records the request's organization, and the
+/// organization it records when it does not. A block or a request without a
+/// recorded organization matches nothing.
+fn check_block_organization_matches_request(facet: &AnthropicBlockFacet, request_organization_id: Option<&str>) -> Result<(), Option<String>> {
     match (facet.organization_id.as_deref(), request_organization_id) {
         (Some(block), Some(request)) if block == request => Ok(()),
         _ => Err(facet.organization_id.clone()),
@@ -2335,6 +2392,7 @@ impl AnthropicState {
                     reason: match reason {
                         "prefix_binding_mismatch" => DropReason::PrefixChanged,
                         "model_binding_mismatch" => DropReason::ProducerNotRead,
+                        "organization_binding_mismatch" => DropReason::OrganizationMismatch,
                         other => DropReason::Unrecognized(other.to_string()),
                     },
                 },
@@ -2730,8 +2788,9 @@ mod tests {
     }
 
     /// A context grafted together from several producers: a Gemini block, an
-    /// OpenAI block, a Claude block whose facet lost its model, and a system
-    /// message that lands right after an assistant turn.
+    /// OpenAI block, a Claude block whose facet lost its model, a system
+    /// message that lands right after an assistant turn, and two Fable 5.2
+    /// turns, one from another account.
     #[test]
     fn grafted_context_from_several_producers() {
         let messages = vec![
@@ -2752,8 +2811,16 @@ mod tests {
                 ContentBlock::text("c"),
             ]),
             assistant(vec![signed("claude-opus-5-5"), ContentBlock::tool_result_text("toolu_9", "ok", false, None)]),
+            assistant(vec![
+                attach_anthropic_facet(
+                    ContentBlock::thinking("elsewhere"),
+                    AnthropicBlockFacet { signature: Some("c2ln".into()), ..AnthropicBlockFacet::new("claude-fable-5-2", Some("another-organization")) },
+                ),
+                ContentBlock::text("d"),
+            ]),
+            assistant(vec![signed("claude-fable-5-2"), ContentBlock::text("e")]),
         ];
-        let p = projected("claude-opus-5-5", messages);
+        let p = projected("claude-fable-5-2", messages);
         let tool_names: Vec<&str> = p.body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(tool_names, vec!["web_fetch", "web_search"], "the client tool keeps its name, and the server tool of that name is left out");
         let wire = p.body["messages"].as_array().unwrap();
@@ -2763,8 +2830,14 @@ mod tests {
         assert_eq!(wire[5]["content"][0]["text"], "[thinking: old]", "a facet without its model does not parse, so its signature stays home");
         assert_eq!(wire[6]["role"], "user", "an assistant message holding a tool result goes as a user message");
         assert_eq!(wire[6]["content"][0]["text"], "[thinking: hm]", "so its signed thinking goes as text");
+        assert_eq!(wire[7]["content"][0]["text"], "[thinking: elsewhere]", "another account's Fable 5.2 thinking goes as text");
+        assert_eq!(wire[8]["content"][0]["type"], "thinking", "this account's Fable 5.2 thinking goes as itself");
         let kinds: Vec<&DeviationKind> = p.deviations.iter().map(|d| &d.kind).collect();
         assert_eq!(kinds.iter().filter(|k| ***k == DeviationKind::ThinkingDemotedToText).count(), 3);
+        assert!(kinds.contains(&&DeviationKind::ThinkingDemotedToTextForOrganizationMismatch {
+            block_organization_id: Some("another-organization".into()),
+            request_organization_id: Some(ORGANIZATION_ID.into()),
+        }));
         assert!(kinds.contains(&&DeviationKind::ThinkingDropped { reason: DropReason::TokenAbsent }));
         assert!(kinds.contains(&&DeviationKind::SystemDemotedToUser));
     }
@@ -2781,6 +2854,13 @@ mod tests {
         assert!(!reads_thinking_from("claude-opus-5", "claude-opus-5-5"));
         assert!(!reads_thinking_from("claude-sonnet-5", "claude-fable-5-1"));
         assert!(reads_thinking_from("claude-sonnet-5", "claude-opus-4-8"));
+        assert!(reads_thinking_from("claude-fable-5-2", "claude-fable-5-1"));
+        assert!(reads_thinking_from("claude-fable-5-2", "claude-opus-5-5"));
+        assert!(reads_thinking_from("claude-mythos-5-2", "claude-fable-5-2"));
+        assert!(!reads_thinking_from("claude-fable-5-1", "claude-fable-5-2"));
+        assert!(!reads_thinking_from("claude-mythos-5-1", "claude-fable-5-2"));
+        assert!(!reads_thinking_from("claude-opus-5-5", "claude-fable-5-2"));
+        assert!(!reads_thinking_from("claude-fable-5", "claude-fable-5-2"));
         assert!(!reads_thinking_from("claude-opus-5-5", "gemini-3-flash"));
     }
 
