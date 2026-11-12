@@ -180,6 +180,11 @@ impl LlmProvider for GeminiProvider {
             ],
             GeminiVariant::ApiKey => vec![
                 Model {
+                    id: "gemini-4-carbon".into(), name: "Gemini 4 Carbon".into(),
+                    reasoning: true, context_window: 1_048_576, max_tokens: 65_536,
+                    cost: ModelCost { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 0.0 },
+                },
+                Model {
                     id: "gemini-4-argon".into(), name: "Gemini 4 Argon".into(),
                     reasoning: true, context_window: 1_048_576, max_tokens: 65_536,
                     cost: ModelCost { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 0.0 },
