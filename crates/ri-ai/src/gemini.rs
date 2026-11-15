@@ -390,13 +390,14 @@ fn classify_error(status: u16, body: &str, retry_after_ms: Option<u64>) -> ApiEr
     ApiError::other(err)
 }
 
-/// Whether a Gemini 429 names a daily/long-window quota or exhausted balance --
-/// the throttle won't clear on a short backoff (the `QuotaFailure`/`ErrorInfo`
-/// details carry the metric name).
+/// Whether a Gemini 429 names a daily/long-window quota, an exhausted balance,
+/// or the project's monthly spending cap -- the throttle won't clear on a short
+/// backoff. Quotas name their metric in the `QuotaFailure`/`ErrorInfo` details;
+/// the spending cap carries no details and says so only in its message.
 fn is_permanent_quota(error: Option<&Value>) -> bool {
     let Some(error) = error else { return false };
     let hay = error.to_string().to_lowercase();
-    hay.contains("perday") || hay.contains("daily") || hay.contains("quota_exhausted")
+    hay.contains("perday") || hay.contains("daily") || hay.contains("quota_exhausted") || hay.contains("spending cap")
 }
 
 /// Gemini's retry delay lives in the body as a `google.rpc.RetryInfo` detail
