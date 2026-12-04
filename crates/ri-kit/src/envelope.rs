@@ -39,6 +39,12 @@ use serde::{Deserialize, Serialize};
 pub struct Envelope {
     /// The ref whose owner should apply this instruction.
     pub to: RefId,
+    /// The session that wrote this envelope. `None` on an envelope written
+    /// before envelopes recorded their author. A jump's arrival note names
+    /// an author other than `to`, so a session moved by another one reads
+    /// who moved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<RefId>,
     /// What the owner should do on pickup.
     pub instruction: Instruction,
 }

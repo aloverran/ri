@@ -3,6 +3,7 @@
 pub mod caps;
 pub mod chat;
 pub mod commands;
+pub mod cut;
 pub mod envelope;
 pub mod meta_tools;
 pub mod tool_declaration;

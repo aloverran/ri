@@ -1,6 +1,6 @@
 //! Meta-tools for orchestrating ri from within an agent loop.
 //!
-//! Eight tools. Six are pure data operations on the three atoms of
+//! Ten tools. Eight are pure data operations on the three atoms of
 //! `ri::model` -- they need only a [`StoreAccess`]. `updateRef` is data plus
 //! one runtime seam: persisting a ref move must also keep a resident session's
 //! cached head in step, so it routes through [`MetaExec`] too. `runAgent` and
@@ -15,6 +15,12 @@
 //!   Ref       updateRef       readRef       data + one runtime seam
 //!   Agent     runAgent        readAgent     runtime (MetaExec)
 //! ```
+//!
+//! `rewindSession` and `rewindOwnSession` are shorthand over a `createContext`
+//! jump: each writes a jump envelope whose target is a session's persisted
+//! head, cut at a named message. `rewindOwnSession` can address only the
+//! caller, so a grant that holds it and none of `rewindSession`,
+//! `createContext`, or `updateRef` limits a session to relocating itself.
 //!
 //! `context_id` is the universal plug: `createMessage`/`createContext` produce
 //! the messages and contexts an execute tool consumes, and `updateRef` points a
@@ -167,8 +173,8 @@ pub trait MetaExec: Send + Sync {
 ///
 /// A running ref -- including the caller's own -- is never repointed by
 /// `updateRef` (the loop owns its head); a live ref relocates its head only
-/// through its own loop, via a `jump` envelope (`createContext` /
-/// `crate::envelope`).
+/// through its own loop, via a `jump` envelope (`createContext`,
+/// `rewindSession`, `rewindOwnSession` / `crate::envelope`).
 pub fn create(
     store: Arc<dyn StoreAccess>,
     exec: Arc<dyn MetaExec>,
@@ -199,6 +205,18 @@ pub fn create(
     if caps.contains("readRef") {
         tools.push(Box::new(ReadRefTool { store: store.clone() }));
     }
+    if caps.contains("rewindSession") {
+        tools.push(Box::new(RewindSessionTool {
+            store: store.clone(),
+            caller_session_id: session_id.clone(),
+        }));
+    }
+    if caps.contains("rewindOwnSession") {
+        tools.push(Box::new(RewindOwnSessionTool {
+            store: store.clone(),
+            caller_session_id: session_id.clone(),
+        }));
+    }
     if caps.contains(RUN_AGENT) {
         tools.push(Box::new(RunAgentTool { store: store.clone(), exec: exec.clone(), caps: caps.clone() }));
     }
@@ -224,7 +242,7 @@ pub fn create(
 /// by construction-site special cases.
 pub const RUN_AGENT: &str = "runAgent";
 
-/// The names of the eight meta-tools, in the order [`create`] builds them. The
+/// The names of the ten meta-tools, in the order [`create`] builds them. The
 /// meta-tool inventory a harness combines with its base tool names when
 /// minting a root grant. Must stay in sync with the set [`create`] can return.
 pub const TOOL_NAMES: &[&str] = &[
@@ -234,6 +252,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "readContext",
     "updateRef",
     "readRef",
+    "rewindSession",
+    "rewindOwnSession",
     RUN_AGENT,
     "readAgent",
 ];
@@ -485,9 +505,9 @@ impl Tool for CreateContextTool {
          session without owning its ref. The optional 'jump' instead addresses \
          a relocation: at its next safe boundary the owner preserves its \
          current head as a live snapshot ref, then resumes from the target with \
-         this context's messages appended -- this is how an agent rewinds or \
-         branches itself. 'merge_into' and \
-         'jump' are mutually exclusive (a context carries one instruction)."
+         this context's messages appended; a jump relocates or branches a head. \
+         'merge_into' and 'jump' are mutually exclusive (a context carries one \
+         instruction)."
     }
 
     fn parameters(&self) -> Value {
@@ -558,8 +578,8 @@ impl Tool for CreateContextTool {
                         messages, followed by any messages you composed into \
                         this context, parented on the old head, the target, and \
                         this context. Until that boundary the ref keeps its \
-                        current head. This is the pull-based way an agent rewinds \
-                        or branches itself; the loop owns its head, so it cannot \
+                        current head. This is the pull-based way to relocate or \
+                        branch a head; the loop owns its head, so it cannot \
                         be repointed from outside. Mutually exclusive with \
                         merge_into.",
                     "properties": {
@@ -757,10 +777,10 @@ impl Tool for CreateContextTool {
 
         let ctx_id = new_ctx.id.to_string();
         let addressed = match &envelope {
-            Some(crate::envelope::Envelope { to, instruction: crate::envelope::Instruction::Merge }) => {
+            Some(crate::envelope::Envelope { to, instruction: crate::envelope::Instruction::Merge, .. }) => {
                 format!(", merge_into [{}]", to)
             }
-            Some(crate::envelope::Envelope { to, instruction: crate::envelope::Instruction::Jump { target } }) => {
+            Some(crate::envelope::Envelope { to, instruction: crate::envelope::Instruction::Jump { target }, .. }) => {
                 format!(", jump [{}] -> target [{}]", to, target)
             }
             None => String::new(),
@@ -809,7 +829,11 @@ fn resolve_envelope(
         if store.get_ref(&dest).is_none() {
             return Err(format!("merge_into: ref [{}] not found", s));
         }
-        return Ok(Some(Envelope { to: dest, instruction: Instruction::Merge }));
+        return Ok(Some(Envelope {
+            to: dest,
+            author: Some(session_id.clone()),
+            instruction: Instruction::Merge,
+        }));
     }
 
     if has_jump {
@@ -831,7 +855,11 @@ fn resolve_envelope(
             .ok_or("jump.target: required (a context id, or a ref id resolved to its head)")?;
         let target = resolve_to_context_id(store, target_str)
             .ok_or_else(|| format!("jump.target: [{}] is neither a known context nor a ref", target_str))?;
-        return Ok(Some(Envelope { to, instruction: Instruction::Jump { target } }));
+        return Ok(Some(Envelope {
+            to,
+            author: Some(session_id.clone()),
+            instruction: Instruction::Jump { target },
+        }));
     }
 
     Ok(None)
@@ -1326,6 +1354,274 @@ fn describe_facets(r: &Ref) -> String {
         Some(Err(e)) => format!("chat facet malformed: {}", e),
         None => "raw (no chat facet)".to_string(),
     }
+}
+
+/// Rewind a session to a message in its persisted head: shorthand over a
+/// `createContext` jump that names a message instead of a target context.
+/// The body is [`stage_rewind`]; the session's owner applies the envelope
+/// at its next boundary.
+struct RewindSessionTool {
+    store: Arc<dyn StoreAccess>,
+    /// The calling session: the default target, the envelope's author, and
+    /// the owner of the family file both written contexts land in.
+    caller_session_id: RefId,
+}
+
+#[async_trait]
+impl Tool for RewindSessionTool {
+    fn name(&self) -> &str {
+        "rewindSession"
+    }
+
+    fn description(&self) -> &str {
+        "Rewind a session to an earlier message in its head. Every message \
+         after last_kept_message_id is dropped from the session's head. A tool \
+         call keeps the results that answer it. The messages in \
+         appended_message_ids are placed right after the kept messages, in \
+         order, followed by a note from the harness that names a snapshot \
+         session holding the full head from before the rewind. The rewind \
+         applies at the session's next boundary: after its current turn's tool \
+         calls if it is running and that turn calls tools, or else at the start \
+         of its next run. Rewinding your own session drops this turn too; other calls in \
+         this turn still run, and their results are dropped with it. To undo a \
+         rewind, jump to its snapshot session with createContext."
+    }
+
+    fn parameters(&self) -> Value {
+        let mut schema = rewind_tool_parameters();
+        schema["properties"]["session_id"] = json!({
+            "type": "string",
+            "description": "The session to rewind. Omit it to rewind your own session."
+        });
+        schema
+    }
+
+    async fn run(&self, input: Value, _cancel: CancellationToken) -> ToolOutput {
+        let session_id = match input.get("session_id") {
+            None | Some(Value::Null) => self.caller_session_id.clone(),
+            Some(Value::String(s)) if !s.is_empty() => RefId::from(s.as_str()),
+            Some(_) => return ToolOutput::error(
+                "session_id: must be a non-empty session id; omit it to rewind your own session"
+            ),
+        };
+        stage_rewind(self.store.as_ref(), &self.caller_session_id, &session_id, &input)
+    }
+}
+
+/// `rewindSession` limited to the caller. Its schema has no `session_id`, and
+/// its run always targets the calling session, so a grant holding this tool
+/// and none of `rewindSession`, `createContext`, or `updateRef` lets a session
+/// relocate only its own head.
+struct RewindOwnSessionTool {
+    store: Arc<dyn StoreAccess>,
+    /// The calling session: the only target, and the envelope's author.
+    caller_session_id: RefId,
+}
+
+#[async_trait]
+impl Tool for RewindOwnSessionTool {
+    fn name(&self) -> &str {
+        "rewindOwnSession"
+    }
+
+    fn description(&self) -> &str {
+        "Rewind your own session to an earlier message in its head. Every \
+         message after last_kept_message_id is dropped from your head. A tool \
+         call keeps the results that answer it. The messages in \
+         appended_message_ids are placed right after the kept messages, in \
+         order, followed by a note from the harness that names a snapshot \
+         session holding the full head from before the rewind. The rewind \
+         applies after this turn's tool calls and drops this turn too; other \
+         calls in this turn still run, and their results are dropped with it. \
+         To undo a rewind, jump to its snapshot session with createContext."
+    }
+
+    fn parameters(&self) -> Value {
+        rewind_tool_parameters()
+    }
+
+    async fn run(&self, input: Value, _cancel: CancellationToken) -> ToolOutput {
+        // Ignoring a session_id would rewind the caller while the caller
+        // believes it rewound another session.
+        if input.get("session_id").is_some_and(|v| !v.is_null()) {
+            return ToolOutput::error(
+                "rewindOwnSession rewinds only your own session and takes no session_id"
+            );
+        }
+        stage_rewind(self.store.as_ref(), &self.caller_session_id, &self.caller_session_id, &input)
+    }
+}
+
+/// The parameters both rewind tools take. `rewindSession` adds `session_id`.
+fn rewind_tool_parameters() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "last_kept_message_id": {
+                "type": "string",
+                "description": "The last message to keep. Message ids appear in the system reminders."
+            },
+            "appended_message_ids": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Messages to place right after the kept messages. \
+                    Create new messages with createMessage."
+            }
+        },
+        "required": ["last_kept_message_id"]
+    })
+}
+
+/// The body of both rewind tools. Cuts the persisted head of `session_id` at
+/// `last_kept_message_id` ([`crate::cut::find_last_kept_index`]), then writes
+/// two contexts into the caller's family file, both parented on that head:
+/// the kept prefix as the jump target, and the envelope carrying the
+/// appended messages. Every check runs before the first write, and the
+/// envelope is written last, so a failure leaves nothing to apply.
+fn stage_rewind(
+    store: &dyn StoreAccess,
+    caller_session_id: &RefId,
+    session_id: &RefId,
+    input: &Value,
+) -> ToolOutput {
+    use crate::cut::CutError;
+    use crate::envelope::{Envelope, Instruction};
+
+    let store = match store.store() {
+        Ok(s) => s,
+        Err(msg) => return ToolOutput::error(&msg),
+    };
+    let Some(session) = store.get_ref(session_id) else {
+        return ToolOutput::error(&format!("ref [{}] not found", session_id));
+    };
+    let Some(head) = store.get_context(&session.head) else {
+        return ToolOutput::error(&format!(
+            "ref [{}] points at a missing head context [{}]", session_id, session.head
+        ));
+    };
+
+    let requested_message_id = match input.get("last_kept_message_id").and_then(|v| v.as_str()) {
+        Some(s) if !s.is_empty() => MessageId::from(s),
+        _ => return ToolOutput::error("missing 'last_kept_message_id' parameter"),
+    };
+    let last_kept_index =
+        match crate::cut::find_last_kept_index(store.pool(), &head.messages, &requested_message_id) {
+            Ok(index) => index,
+            Err(CutError::NotFound) if store.get_message(&requested_message_id).is_none() => {
+                return ToolOutput::error(&format!("message [{}] not found", requested_message_id));
+            }
+            Err(CutError::NotFound) => return ToolOutput::error(&format!(
+                "message [{}] is not in the persisted head [{}] of session [{}] ({} messages). \
+                 Messages written since that session's last checkpoint are not in it yet; a \
+                 session checkpoints at the end of each tool cycle, so to rewind your own \
+                 session to such a message, name it again in your next turn. Messages an \
+                 earlier rewind dropped are not in it any more; to return to them, jump to \
+                 that rewind's snapshot session with createContext.",
+                requested_message_id, head.id, session_id, head.messages.len()
+            )),
+            Err(CutError::Ambiguous { occurrences }) => return ToolOutput::error(&format!(
+                "message [{}] occurs {} times in the persisted head [{}] of session [{}], so a \
+                 rewind to it is ambiguous; name a message that occurs once",
+                requested_message_id, occurrences, head.id, session_id
+            )),
+        };
+    let kept_message_ids = &head.messages[..=last_kept_index];
+    let last_kept_message_id = &head.messages[last_kept_index];
+
+    // An appended id that repeats a kept or an earlier appended message would
+    // write a head that the next rewind refuses as ambiguous.
+    let mut appended_message_ids: Vec<MessageId> = Vec::new();
+    match input.get("appended_message_ids") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(entries)) => {
+            for (i, entry) in entries.iter().enumerate() {
+                let id = match entry.as_str() {
+                    Some(s) if !s.is_empty() => MessageId::from(s),
+                    _ => return ToolOutput::error(&format!(
+                        "appended_message_ids[{}]: must be a non-empty message id string", i
+                    )),
+                };
+                if store.get_message(&id).is_none() {
+                    return ToolOutput::error(&format!(
+                        "appended_message_ids[{}]: message [{}] not found", i, id
+                    ));
+                }
+                if kept_message_ids.contains(&id) {
+                    return ToolOutput::error(&format!(
+                        "appended_message_ids[{}]: message [{}] is already among the kept messages",
+                        i, id
+                    ));
+                }
+                if let Some(earlier_index) = appended_message_ids.iter().position(|a| a == &id) {
+                    return ToolOutput::error(&format!(
+                        "appended_message_ids[{}]: message [{}] repeats appended_message_ids[{}]",
+                        i, id, earlier_index
+                    ));
+                }
+                appended_message_ids.push(id);
+            }
+        }
+        Some(_) => return ToolOutput::error("appended_message_ids: must be an array of message ids"),
+    }
+
+    let family_store = match crate::chat::family_store(&store, caller_session_id) {
+        Ok(s) => s,
+        Err(e) => return ToolOutput::error(&format!("resolve family store: {}", e)),
+    };
+    let target = Context::new(kept_message_ids.to_vec(), vec![head.id.clone()], None);
+    if let Err(e) = family_store.write_context(&target) {
+        return ToolOutput::error(&format!("failed to write the target context: {}", e));
+    }
+    let mut envelope = Context::new(appended_message_ids, vec![head.id.clone()], None);
+    if let Err(e) = envelope.set_facet(&Envelope {
+        to: session_id.clone(),
+        author: Some(caller_session_id.clone()),
+        instruction: Instruction::Jump { target: target.id.clone() },
+    }) {
+        return ToolOutput::error(&format!("failed to stamp envelope facet: {}", e));
+    }
+    if let Err(e) = family_store.write_context(&envelope) {
+        return ToolOutput::error(&format!("failed to write the envelope: {}", e));
+    }
+    tracing::info!(
+        "session [{}] staged a rewind of session [{}] through message [{}] in envelope [{}]",
+        caller_session_id, session_id, last_kept_message_id, envelope.id
+    );
+
+    let kept_phrase = match kept_message_ids.len() {
+        1 => "1 message".to_string(),
+        n => format!("{} messages", n),
+    };
+    let appended_phrase = match envelope.messages.len() {
+        0 => String::new(),
+        1 => ", then 1 appended message".to_string(),
+        n => format!(", then {} appended messages", n),
+    };
+    let mut text = format!(
+        "Staged a rewind of session [{}] in envelope [{}]. At the session's next boundary its \
+         head becomes the {} through [{}]{}, then a harness note.",
+        session_id, envelope.id, kept_phrase, last_kept_message_id, appended_phrase
+    );
+    if last_kept_message_id != &requested_message_id {
+        text.push_str(&format!(
+            " [{}] is a tool call, so the cut moved forward to its result [{}].",
+            requested_message_id, last_kept_message_id
+        ));
+    }
+    text.push_str(" The head before the rewind becomes a snapshot session.");
+    if crate::chat::read_facet(&session).is_none() {
+        text.push_str(&format!(
+            " Ref [{}] has no chat facet, so no loop runs on it, and the rewind stays pending \
+             in its inbox.",
+            session_id
+        ));
+    }
+    ToolOutput::text(text).with_details(json!({
+        "session_id": session_id.to_string(),
+        "target_context_id": target.id.to_string(),
+        "envelope_context_id": envelope.id.to_string(),
+        "last_kept_message_id": last_kept_message_id.to_string(),
+    }))
 }
 
 // -- Agent -------------------------------------------------------------------

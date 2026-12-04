@@ -1022,3 +1022,250 @@ async fn read_agent_wait_ends_on_idle_expiry_or_refusal() {
     assert!(out.is_error);
     assert!(text(&out).contains("positive whole number"), "got: {}", text(&out));
 }
+
+/// Write a head for `session_id`: three system messages, a request, and two
+/// tool cycles. Returns the message ids in head order: [system 0, system 1,
+/// system 2, request, call 1, result 1, call 2, result 2].
+fn seed_head(dir: &PathBuf, session_id: &RefId) -> Vec<String> {
+    let store = mount(dir);
+    let messages = vec![
+        ri::Message::new(Role::System, vec![ri::ContentBlock::text("system 0")], None),
+        ri::Message::new(Role::System, vec![ri::ContentBlock::text("system 1")], None),
+        ri::Message::new(Role::System, vec![ri::ContentBlock::text("system 2")], None),
+        ri::Message::new(Role::User, vec![ri::ContentBlock::text("request")], None),
+        ri::Message::new(Role::Assistant, vec![ri::ContentBlock::tool_use("call_1", "read", json!({}))], None),
+        ri::Message::new(Role::User, vec![ri::ContentBlock::tool_result_text("call_1", "result 1", false, None)], None),
+        ri::Message::new(Role::Assistant, vec![ri::ContentBlock::tool_use("call_2", "read", json!({}))], None),
+        ri::Message::new(Role::User, vec![ri::ContentBlock::tool_result_text("call_2", "result 2", false, None)], None),
+    ];
+    let family = ri_kit::chat::family_store(&store, session_id).unwrap();
+    for message in &messages {
+        family.write_message(message).unwrap();
+    }
+    let ids: Vec<MessageId> = messages.iter().map(|m| m.id.clone()).collect();
+    ri_kit::chat::advance_head(&family, session_id, ids.clone(), None).unwrap();
+    ids.iter().map(|id| id.to_string()).collect()
+}
+
+/// The target context and the envelope a successful rewind wrote, read back
+/// from a fresh mount.
+fn staged_rewind(f: &Fixture, out: &ToolOutput) -> (ri::Context, ri::Context) {
+    assert!(!out.is_error, "rewind failed: {}", text(out));
+    let store = mount(&f.dir);
+    let target = store.get_context(&ContextId::from(detail_str(out, "target_context_id").as_str())).unwrap();
+    let envelope = store.get_context(&ContextId::from(detail_str(out, "envelope_context_id").as_str())).unwrap();
+    (target, envelope)
+}
+
+fn ids_of(messages: &[MessageId]) -> Vec<String> {
+    messages.iter().map(|m| m.to_string()).collect()
+}
+
+#[tokio::test]
+async fn session_rewinds_itself_to_its_request() {
+    use ri_kit::envelope::{Envelope, Instruction};
+    let f = fixture("rewind-self");
+    let head_ids = seed_head(&f.dir, &f.session_id);
+    let head = mount(&f.dir).get_ref(&f.session_id).unwrap().head;
+    let note = f.one_message("user", "what the first attempt found").await;
+
+    let out = f.run("rewindSession", json!({
+        "last_kept_message_id": head_ids[3],
+        "appended_message_ids": [note],
+    })).await;
+    let (target, envelope) = staged_rewind(&f, &out);
+    assert_eq!(text(&out), format!(
+        "Staged a rewind of session [{}] in envelope [{}]. At the session's next boundary its head \
+         becomes the 4 messages through [{}], then 1 appended message, then a harness note. The \
+         head before the rewind becomes a snapshot session.",
+        f.session_id, envelope.id, head_ids[3]
+    ));
+    assert_eq!(ids_of(&target.messages), head_ids[..4].to_vec());
+    assert_eq!(target.parents, vec![head.clone()]);
+    assert_eq!(ids_of(&envelope.messages), vec![note.clone()]);
+    assert_eq!(envelope.parents, vec![head.clone()]);
+    assert_eq!(envelope.facet::<Envelope>().unwrap().unwrap(), Envelope {
+        to: f.session_id.clone(),
+        author: Some(f.session_id.clone()),
+        instruction: Instruction::Jump { target: target.id.clone() },
+    });
+
+    let out = f.run("readRef", json!({ "ref_id": f.session_id.as_str() })).await;
+    assert!(
+        text(&out).contains(&format!("{} [jump -> {}]", envelope.id, target.id)),
+        "the jump is pending until the session's loop applies it: {}", text(&out)
+    );
+
+    let schema = f.tool("rewindOwnSession").parameters();
+    assert!(schema["properties"].get("session_id").is_none(), "no session_id in {}", schema);
+    let out = f.run("rewindOwnSession", json!({
+        "last_kept_message_id": head_ids[3],
+        "appended_message_ids": [note],
+    })).await;
+    let (target, envelope) = staged_rewind(&f, &out);
+    assert_eq!(ids_of(&target.messages), head_ids[..4].to_vec());
+    assert_eq!(ids_of(&envelope.messages), vec![note.clone()]);
+    let facet = envelope.facet::<Envelope>().unwrap().unwrap();
+    assert_eq!(facet.to, f.session_id);
+    assert_eq!(facet.author, Some(f.session_id.clone()));
+
+    let out = f.run("rewindOwnSession", json!({
+        "session_id": "ref_other",
+        "last_kept_message_id": head_ids[3],
+    })).await;
+    assert!(out.is_error);
+    assert_eq!(text(&out), "rewindOwnSession rewinds only your own session and takes no session_id");
+}
+
+#[tokio::test]
+async fn rewind_named_at_a_tool_call_a_system_message_and_the_last_message() {
+    let f = fixture("rewind-cuts");
+    let head_ids = seed_head(&f.dir, &f.session_id);
+
+    let out = f.run("rewindSession", json!({ "last_kept_message_id": head_ids[4] })).await;
+    let (target, envelope) = staged_rewind(&f, &out);
+    assert_eq!(ids_of(&target.messages), head_ids[..6].to_vec(), "the call keeps its result");
+    assert!(envelope.messages.is_empty());
+    assert_eq!(detail_str(&out, "last_kept_message_id"), head_ids[5]);
+    assert!(
+        text(&out).contains(&format!(
+            "the 6 messages through [{}], then a harness note. [{}] is a tool call, so the cut moved \
+             forward to its result [{}].",
+            head_ids[5], head_ids[4], head_ids[5]
+        )),
+        "got: {}", text(&out)
+    );
+
+    let out = f.run("rewindSession", json!({ "last_kept_message_id": head_ids[0] })).await;
+    let (target, _) = staged_rewind(&f, &out);
+    assert_eq!(ids_of(&target.messages), head_ids[..1].to_vec(), "a system message stays as named");
+    assert!(text(&out).contains(&format!("the 1 message through [{}]", head_ids[0])), "got: {}", text(&out));
+
+    let out = f.run("rewindSession", json!({ "last_kept_message_id": head_ids[7] })).await;
+    let (target, _) = staged_rewind(&f, &out);
+    assert_eq!(ids_of(&target.messages), head_ids, "a cut at the last message is allowed");
+
+    let out = f.run("rewindSession", json!({
+        "last_kept_message_id": head_ids[3],
+        "appended_message_ids": [head_ids[5]],
+    })).await;
+    let (target, envelope) = staged_rewind(&f, &out);
+    assert_eq!(ids_of(&target.messages), head_ids[..4].to_vec());
+    assert_eq!(ids_of(&envelope.messages), vec![head_ids[5].clone()], "a result whose call was cut");
+}
+
+#[tokio::test]
+async fn orchestrator_rewinds_a_sub_agent_and_a_raw_ref() {
+    use ri_kit::envelope::{Envelope, Instruction};
+    let f = fixture("rewind-other");
+    let sub_agent = ri_kit::chat::create(&mount(&f.dir), ri_kit::chat::ChatFacet {
+        title: "sub-agent".to_string(),
+        cwd: Some("/tmp".to_string()),
+        host: None,
+        parent: Some(f.session_id.clone()),
+        pinned: false,
+    })
+    .unwrap();
+    let sub_agent_ids = seed_head(&f.dir, &sub_agent.id);
+
+    let out = f.run("rewindSession", json!({
+        "session_id": sub_agent.id.as_str(),
+        "last_kept_message_id": sub_agent_ids[3],
+    })).await;
+    let (target, envelope) = staged_rewind(&f, &out);
+    assert!(
+        text(&out).starts_with(&format!("Staged a rewind of session [{}]", sub_agent.id)),
+        "got: {}", text(&out)
+    );
+    assert!(!text(&out).contains("no chat facet"), "got: {}", text(&out));
+    assert_eq!(ids_of(&target.messages), sub_agent_ids[..4].to_vec());
+    assert_eq!(envelope.facet::<Envelope>().unwrap().unwrap(), Envelope {
+        to: sub_agent.id.clone(),
+        author: Some(f.session_id.clone()),
+        instruction: Instruction::Jump { target: target.id.clone() },
+    });
+
+    let topic_message = f.one_message("user", "topic").await;
+    let topic_context = f.context_of(&[topic_message.as_str()]).await;
+    f.run("updateRef", json!({ "ref_id": "ref_topic", "context_id": topic_context })).await;
+    let out = f.run("rewindSession", json!({
+        "session_id": "ref_topic",
+        "last_kept_message_id": topic_message,
+    })).await;
+    let (_, envelope) = staged_rewind(&f, &out);
+    assert!(
+        text(&out).ends_with(
+            "Ref [ref_topic] has no chat facet, so no loop runs on it, and the rewind stays \
+             pending in its inbox."
+        ),
+        "got: {}", text(&out)
+    );
+    let out = f.run("readRef", json!({ "ref_id": "ref_topic" })).await;
+    assert!(text(&out).contains("inbox (1 pending envelope)"), "got: {}", text(&out));
+    assert!(text(&out).contains(envelope.id.as_str()), "got: {}", text(&out));
+}
+
+#[tokio::test]
+async fn rewind_refusals_write_nothing() {
+    let f = fixture("rewind-refusals");
+    let head_ids = seed_head(&f.dir, &f.session_id);
+    let head = mount(&f.dir).get_ref(&f.session_id).unwrap().head;
+    let outside = f.one_message("user", "not in the head").await;
+    let duplicated = f.one_message("user", "twice").await;
+    let duplicated_context = f.context_of(&[duplicated.as_str(), duplicated.as_str()]).await;
+    f.run("updateRef", json!({ "ref_id": "ref_duplicated", "context_id": duplicated_context })).await;
+    let context_count = || mount(&f.dir).pool().find_contexts(|_| true).len();
+    let before = context_count();
+
+    let cases = [
+        (json!({}), "missing 'last_kept_message_id' parameter".to_string()),
+        (json!({ "last_kept_message_id": "msg_nope" }), "message [msg_nope] not found".to_string()),
+        (
+            json!({ "last_kept_message_id": outside }),
+            format!(
+                "message [{}] is not in the persisted head [{}] of session [{}] (8 messages). Messages \
+                 written since that session's last checkpoint",
+                outside, head, f.session_id
+            ),
+        ),
+        (
+            json!({ "session_id": "ref_duplicated", "last_kept_message_id": duplicated }),
+            format!(
+                "message [{}] occurs 2 times in the persisted head [{}] of session [ref_duplicated], so \
+                 a rewind to it is ambiguous",
+                duplicated, duplicated_context
+            ),
+        ),
+        (json!({ "session_id": "ref_nope", "last_kept_message_id": head_ids[3] }), "ref [ref_nope] not found".to_string()),
+        (
+            json!({ "session_id": 7, "last_kept_message_id": head_ids[3] }),
+            "session_id: must be a non-empty session id; omit it to rewind your own session".to_string(),
+        ),
+        (
+            json!({ "last_kept_message_id": head_ids[3], "appended_message_ids": [outside, "msg_nope"] }),
+            "appended_message_ids[1]: message [msg_nope] not found".to_string(),
+        ),
+        (
+            json!({ "last_kept_message_id": head_ids[3], "appended_message_ids": [outside, head_ids[2]] }),
+            format!("appended_message_ids[1]: message [{}] is already among the kept messages", head_ids[2]),
+        ),
+        (
+            json!({ "last_kept_message_id": head_ids[3], "appended_message_ids": [outside, outside] }),
+            format!("appended_message_ids[1]: message [{}] repeats appended_message_ids[0]", outside),
+        ),
+        (
+            json!({ "last_kept_message_id": head_ids[3], "appended_message_ids": outside }),
+            "appended_message_ids: must be an array of message ids".to_string(),
+        ),
+    ];
+    for (input, expected) in cases {
+        let out = f.run("rewindSession", input.clone()).await;
+        assert!(out.is_error, "input {} should be refused, got: {}", input, text(&out));
+        assert!(text(&out).starts_with(&expected), "input {}:\n  got:      {}\n  expected: {}", input, text(&out), expected);
+    }
+    assert_eq!(context_count(), before, "no refusal wrote a context");
+
+    let out = f.run("rewindSession", json!({ "last_kept_message_id": head_ids[3] })).await;
+    staged_rewind(&f, &out);
+    assert_eq!(context_count(), before + 2, "a rewind writes the target and the envelope");
+}
